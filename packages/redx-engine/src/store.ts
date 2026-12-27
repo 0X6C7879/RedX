@@ -1616,7 +1616,7 @@ export class Store {
       if(status==='cancelled'||cancelReason!==null){
         const assignment=this.assignment(run),goal=assignment?this.node<Goal>(run.projectId,assignment.goalId,'goal'):undefined
         const stoppedStep=run.stepId&&assignment?.status==='cancelled'?this.db.prepare("SELECT json_extract(data,'$.cancelReason') AS reason FROM events WHERE project_id=? AND node_id=? AND type='step.completed' ORDER BY id DESC LIMIT 1").get(run.projectId,run.stepId)?.reason:null
-        run.cancelReason=typeof stoppedStep==='string'?stoppedStep:assignment?.handoffPending?'handoff':goal&&goal.status!=='open'?'goal_'+goal.status:cancelReason
+        run.cancelReason=typeof stoppedStep==='string'?stoppedStep:assignment?.handoffPending?'handoff':goal&&goal.status!=='open'?'goal_'+goal.status:assignment?.status==='parked'?'parked':cancelReason
       }
       if (run.activity === 'plan') {
         const planner = this.assignment(run) as GraphPlanner

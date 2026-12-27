@@ -28,6 +28,7 @@ General 不挂载执行工具栈、MCP、HTTP、资源/能力执行工具，也�
 - Soldier 用 `submit_flag` 提交 Flag，平台结果立即写入题目进度；得分的提交唤醒同题 Planner。有提交接口的题目由引擎在平台确认全部 Flag 后自动停 Step/Planner、关实例并验收根 Goal（平台回执 Fact），手动验收返回 409。无提交接口的 Flag 题只留候选证据，标记 completion unknown。
 - 停滞从最近一次 Flag 得分或阶段 Goal 验收起算，普通 Fact/Finding 不重置。Park 后恢复的题目重新计时，只有存在未开始题目或搁置次数未满 3 次的其他可换入搁置题目时才自动 Park；单题最多自动搁置 3 次，剩余题目均满 3 次或后面已无其他题目时不再搁置当前恢复题，待其结束后再依次恢复剩余搁置题。
 - 引擎停题（及 Commander 的默认 Park）条件是 `no_unstarted_tasks`：没有未开始题目后，按未满 3 次优先、同档按搁置先后每次唤醒一题；`manual` 仅人工恢复。
+- Park 会释放题目名额和靶机实例。恢复时，被 Park 打断的执行沿用原 Run 和原生 Session 继续，并收到当前靶机地址及核对旧连接的提示；没有可续会话的旧 Step 在容器重建后取消，由 General 重新派发。
 - 空闲题目由引擎排序：未做过、难度低、接近解出、分值高优先；引擎按此顺序派题。无事实产出或失败的尝试间隔一个“无活动检查”时长（`tactical_minutes`）后才重派。单 Soldier 题停滞到 `second_angle_minutes` 时，引擎在有空闲 Worker 名额时加派 1 个换角度的 Soldier，每次停滞一次；到 `general_minutes` 再升级 General。
 - Planner 派发 Step 时，内容相同或 `coverage` 键相同且没有新 `sourceIds` 的会被拒绝；批量派发只跳过重复项并在 `duplicates` 返回已有 Step，其他错误整批回滚。已取消或结果全部作废的 Step 可重做。
 - `legion_plan(action=supersede)` 作废错误 Fact：原节点留作审计并退出规划上下文；Standard 与 Benchmark 的规划者均可用。失去全部支撑的 Finding 随之作废，仍有部分支撑的作为 `weakenedFindingIds` 返回；依赖它们的排队 Step 取消，以它们验收的阶段 Goal 重开，运行中的 Step 返回给 Planner 处理。

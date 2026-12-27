@@ -14,7 +14,7 @@ import { watch, realpathSync } from 'node:fs'
 import { createEngine } from '../src/index.ts'
 import { createPlanGuard } from '../src/plan-guard.ts'
 import { taskTodoOwner } from '../src/legion-todos.ts'
-import { efficiencyToolAvailable, graphTools, activityPrompt, activityLimits, graphUpdate, livePlan, launchContext, reportContext, runMock, LIVE_PLAN_CONTEXT_ORDER } from '../src/runner.ts'
+import { efficiencyToolAvailable, graphTools, activityPrompt, activityLimits, graphUpdate, livePlan, currentTargets, launchContext, reportContext, runMock, LIVE_PLAN_CONTEXT_ORDER } from '../src/runner.ts'
 import { verbTools, verbToolAvailable, resourceTools, projectRemotePrerequisites, remoteToolPrereqSatisfied } from '../src/capability-verbs.ts'
 import { PluginManager, registerPluginRoutes } from '../../redx-dsh/lib/plugins.js'
 import { load, repoRoot } from '../../redx-dsh/lib/loader.js'
@@ -431,7 +431,7 @@ export async function apply(ctx, options) {
       notices.cursor = Math.max(notices.cursor, pendingGraphNotice(handle.agent)?.update.cursor ?? 0)
       if (!reporting && step?.role) legionMailbox = attachLegionMailbox(ctx, engine.legion, { projectId: run.projectId, actor: run.id, sessionId: run.id, agent: handle.agent, message, closing: () => finished || signal.aborted })
       if (reporting) prompt(JSON.stringify({ ...(resume ? { continue: true } : {}), ...reportContext(store, run, step.reportFindingId??step.sourceIds[0]) }))
-      else prompt(resume ? JSON.stringify({continue:true,...(planning ? launchContext(store,run.id,context.currentMaxSteps?context.currentMaxSteps():config.maxSteps,true) : {})}) : JSON.stringify(launchContext(store, run.id,
+      else prompt(resume ? JSON.stringify({continue:true,...(planning ? launchContext(store,run.id,context.currentMaxSteps?context.currentMaxSteps():config.maxSteps,true) : currentTargets(store,run.projectId,step?.taskKey))}) : JSON.stringify(launchContext(store, run.id,
         context.currentMaxSteps ? context.currentMaxSteps() : config.maxSteps)))
       // Changes committed during activation remain in the event log until this scan.
       steer(run.projectId)

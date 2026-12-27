@@ -753,6 +753,48 @@ test('reactivate schedules a fresh container start so a resumed Worker needs no 
   assert.ok((f.store.project(f.p.id).benchmarkHosts?.['A']?.length ?? 0) > 0, 'authorized target restored without a manual start')
 })
 
+test('a reactivated task continues the Run its Park interrupted, on a restarted container', async t => {
+  const f = fixture(t)
+  f.platform({ tasks: { A: { flags: ['a', 'a2'], got: [], instance: 'running' }, B: { flags: ['b'], got: [] } } })
+  await registerBenchmarkPlatform(f.store, f.config, f.p.id, { script: 'platform.py', instances: true })
+  const graph = f.graph('A'), add = (description: string) => f.store.forGraph(f.p.id, graph.id).addStep(f.p.id, { role: 'soldier', taskKey: 'A', description, sourceIds: [graph.originId], goalId: graph.goalId })
+  f.legion.spawn(f.p.id, { role: 'general', taskKey: 'A', description: 'plan', graphId: graph.id, sourceIds: [graph.originId], goalId: graph.goalId })
+  assert.equal(f.graph('A').planner?.status, 'pending')
+  const step = add('interrupted'), unstarted = add('never started'), run = f.run(step)
+  f.store.checkpoint(run.id, { sessionId: run.id })
+
+  f.legion.park(f.p.id, 'A', 'stalled', 'later', ['no_unstarted_tasks'])
+  f.store.finishRun(run.id, 'cancelled', null, 'Project or Step stopped')
+  await releaseParkedInstance(f.store, f.config, f.p.id, 'A')
+  assert.equal(f.data('A').platformInstance.status, 'stopped', 'an interrupted Run does not keep the parked container')
+  assert.equal(f.legion.questionCapacity(1).activeTasks, 0, 'nor the question slot')
+
+  f.legion.reactivate(f.p.id, 'A', 'resume')
+  await startReactivatedInstance(f.store, f.config, f.p.id, 'A')
+  assert.equal(f.store.node<Step>(f.p.id, unstarted.id, 'step').status, 'cancelled', 'a Step without a Session is left to the General')
+  const resumed = f.run(f.store.node<Step>(f.p.id, step.id, 'step'))
+  assert.equal(resumed.id, run.id)
+  assert.deepEqual(resumed.checkpoint, { sessionId: run.id })
+  assert.equal(resumed.endedAt, null)
+  assert.match(f.legion.messages(f.p.id, run.id)[0].content, /currentTargets/)
+})
+
+test('automatic resume waits until the parked container has closed', async t => {
+  const f = fixture(t)
+  f.platform({ tasks: { A: { flags: ['a'], got: [], instance: 'running' } } })
+  await registerBenchmarkPlatform(f.store, f.config, f.p.id, { script: 'platform.py', instances: true })
+  const config = { ...f.config, maxBenchmarkTasks: 2 }
+  f.legion.dispatchBenchmark(f.p.id, config)
+  f.legion.park(f.p.id, 'A', 'stalled', 'later', ['no_unstarted_tasks'])
+  f.legion.dispatchBenchmark(f.p.id, config)
+  assert.equal(f.steps('A')[0].status, 'parked', 'a free slot must not resume a task whose container is closing')
+  assert.equal(f.data('A').releasePending, true)
+  await releaseParkedInstance(f.store, f.config, f.p.id, 'A')
+  f.legion.dispatchBenchmark(f.p.id, config)
+  assert.equal(f.steps('A')[0].status, 'pending')
+  assert.equal(f.data('A').startPending, true, 'the resumed task gets a fresh container')
+})
+
 test('a quick resume that kept its container does not reschedule a start', async t => {
   const f = fixture(t)
   f.platform({ tasks: { A: { flags: ['a'], got: [], instance: 'running' }, B: { flags: ['b'], got: [] } } })

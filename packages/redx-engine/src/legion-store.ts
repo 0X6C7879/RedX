@@ -504,7 +504,8 @@ export class LegionStore {
     }
     const readiness=this.parkReadiness(projectId)
     const busy=new Set((['running','paused','unknown'] as const).flatMap(status=>this.store.runsByStatus(status,projectId)).map(r=>r.graphId))
-    const ready=tasks().filter(g=>readiness.get(g.taskKey!)?.parkReady&&!busy.has(g.id)&&records.get(g.taskKey!)?.platformCompleted!==true&&!this.steps(projectId,g.taskKey!).some(s=>s.handoffPending))
+    // A closing container would be lost under the resumed Session; its close triggers the next pass.
+    const ready=tasks().filter(g=>readiness.get(g.taskKey!)?.parkReady&&!busy.has(g.id)&&!records.get(g.taskKey!)?.releasePending&&records.get(g.taskKey!)?.platformCompleted!==true&&!this.steps(projectId,g.taskKey!).some(s=>s.handoffPending))
       .sort((a,b)=>((records.get(a.taskKey!)?.parkCount??0)>=MAX_AUTO_PARKS?1:0)-((records.get(b.taskKey!)?.parkCount??0)>=MAX_AUTO_PARKS?1:0)||String(records.get(a.taskKey!)?.park?.at??'').localeCompare(String(records.get(b.taskKey!)?.park?.at??''))||(a.taskKey??a.id).localeCompare(b.taskKey??b.id))
     // Not `taskSlots`: that is capped by unstarted tasks and would never wake a parked one.
     const capacity=this.questionCapacity(max)
@@ -606,19 +607,24 @@ export class LegionStore {
       // A resumed task gets a full time box; stagnation before the Park is already spent. Cancel a pending instance close so a quick resume can keep its container.
       this.store.db.prepare("UPDATE legion_tasks SET data=json_remove(json_set(data,'$.resumedAt',?),'$.releasePending','$.park') WHERE project_id=? AND task_key=?").run(now(),projectId,taskKey)
       // The park released the container; schedule a fresh start so the resumed Worker gets a live target without a manual start. A quick resume that kept its container (still available, or hosts intact) skips this.
+      const instanceApi=!completed&&!!record&&benchmarkAdapter(this.store,projectId).instanceApi
       let restartScheduled=false
-      if(!completed&&record&&benchmarkAdapter(this.store,projectId).instanceApi){
+      if(instanceApi){
         const inst=JSON.parse(String(record.data)).platformInstance
         const live=(this.store.project(projectId).benchmarkHosts?.[taskKey]?.length??0)>0||['available','running'].includes(inst?.status)
         if(!live){restartScheduled=true;this.store.db.prepare("UPDATE legion_tasks SET data=json_set(data,'$.startPending',json('true')) WHERE project_id=? AND task_key=?").run(projectId,taskKey)}
       }
       if(planner){planner.status='pending';this.store.savePlanner(planner);this.store.forGraph(projectId,graph!.id).event(projectId,'hint.added',null,{reason})}
-      // When a General's container restarts fresh, stale parked Steps carry old dead IP:Port descriptions; let General re-dispatch cleanly.
-      const cancelSteps=completed||(!!planner&&restartScheduled)
       const cancelReason=completed?'platform_completed':'park_replaced'
       for (const step of steps) {
-        step.status = cancelSteps?'cancelled':'pending'; delete step.parkReason; delete step.resumeCondition
-        this.store.saveNode(step,cancelSteps?cancelReason:null); this.store.event(projectId, cancelSteps?'step.cancelled':'step.reactivated', step, { reason })
+        // The Park interrupted this execution: continue its native Session instead of starting over.
+        const run=completed?undefined:this.store.latestRun(projectId,step.id), interrupted=run?.status==='cancelled'&&run.cancelReason==='parked'&&!!(run.checkpoint as {sessionId?:string}|null)?.sessionId
+        // Without a Session to continue, a restarted container leaves only dead IP:Port descriptions; let General re-dispatch cleanly.
+        const cancel=completed||!interrupted&&!!planner&&restartScheduled
+        if(interrupted){run.status='paused';run.endedAt=null;delete run.cancelReason;this.store.saveRun(run);step.endedAt=null}
+        step.status = cancel?'cancelled':interrupted?'paused':'pending'; delete step.parkReason; delete step.resumeCondition
+        this.store.saveNode(step,cancel?cancelReason:null); this.store.event(projectId, cancel?'step.cancelled':'step.reactivated', step, { reason })
+        if(interrupted&&instanceApi)this.message(projectId,'commander',run.id,'MESSAGE','本题从搁置恢复，沿用原会话进度继续。靶机容器可能已重建：以 currentTargets 为准，先核对旧 shell、登录态和靶机上的文件是否还在，失效的重新建立；已确证的结论不重做。')
       }
       return steps
     })

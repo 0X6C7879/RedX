@@ -285,7 +285,7 @@ export function reportContext(store: Store, run: Run, findingId: string) {
 }
 /** A Benchmark task Graph's origin only names the question; the evaluation and how to reach it come from the Project. */
 const benchmarkContext=(store:Store,projectId:string):{benchmark?:string}=>store.project(projectId).mode==='benchmark'?{benchmark:store.scopeFact(projectId).description}:{}
-const currentTargets=(store:Store,projectId:string,taskKey?:string|null):{currentTargets?:string[]}=>{
+export const currentTargets=(store:Store,projectId:string,taskKey?:string|null):{currentTargets?:string[]}=>{
   if(!taskKey||store.project(projectId).mode!=='benchmark')return {}
   const hosts=store.project(projectId).benchmarkHosts?.[taskKey]
   return hosts?.length?{currentTargets:hosts}:{}
