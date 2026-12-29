@@ -5,6 +5,7 @@ import { CommanderTodos, taskTodoOwner, taskTodoPlanner } from './legion-todos.t
 import { benchmarkAdapter } from './benchmark.ts'
 import { recoverableModelFailure } from './model-recovery.ts'
 import { benchmarkPlatformView } from './benchmark-metadata.ts'
+import { isNegativeFactTitle } from './reusable-state.ts'
 import { formatSurfaceText } from './surface.ts'
 import { Store, ACTIVE_NODE_SQL, STATE_EVENT_SQL } from './store.ts'
 import { HttpError, now, requiredText } from './types.ts'
@@ -320,11 +321,14 @@ export class LegionStore {
     const lines=tasks.slice(0,100).map(t=>`${t.g.taskKey} ${t.status} · ${t.progress?.correct_flag_count??'?'}/${t.progress?.flag_count??'?'} · wake:${t.wake.parkReady?'yes':'no'} · ${t.reason}${t.time}`)
     return{projectId:id,sessionId:campaign.sessionId,cursors:campaign.cursors,budget,lines,
       ...(detail?{
-        platformRecords:this.store.db.prepare('SELECT task_key,data FROM legion_tasks WHERE project_id=?'+(taskKey?' AND task_key=?':'')).all(id,...(taskKey?[taskKey]:[])).map(r=>({taskKey:String(r.task_key),...JSON.parse(String(r.data))})),
+        platformRecords:this.store.db.prepare('SELECT task_key,data FROM legion_tasks WHERE project_id=?'+(taskKey?' AND task_key=?':'')).all(id,...(taskKey?[taskKey]:[])).map(r=>{const {acceptedFlags:_af,platformMetadata:_pm,...rest}=JSON.parse(String(r.data));return{taskKey:String(r.task_key),...rest}}),
         details:tasks.map(t=>{
           const scoped=this.store.forGraph(id,t.g.id),surface=scoped.readSurface(id),goalNode=this.store.node<Goal>(id,t.g.goalId,'goal')
-          const facts=scoped.nodes<Fact>(id,['fact'],{limit:20,order:'newest'}).filter(f=>f.id!==t.g.originId).map(f=>({id:f.id,title:f.title,...(f.superseded?{superseded:f.superseded.reason}:{})}))
-          return {taskKey:t.g.taskKey,graph:{id:t.g.id,taskKey:t.g.taskKey,title:t.g.title,originId:t.g.originId,goalId:t.g.goalId,plannerStatus:t.g.planner?.status??null},goal:{id:goalNode.id,status:goalNode.status,description:goalNode.description},steps:steps.filter(s=>s.graphId===t.g.id).map(s=>({id:s.id,status:s.status,role:s.role,goalId:s.goalId,...(s.coverage?{coverage:s.coverage}:{}),description:s.description.length>160?s.description.slice(0,160)+'…':s.description,factIds:s.factIds})),runs:runs.filter(r=>r.graphId===t.g.id).map(r=>({id:r.id,stepId:r.stepId,status:r.status,worker:r.worker,...(r.error?{error:r.error}:{}),...(r.failureCode?{failureCode:r.failureCode}:{})})),facts,...(surface.nodes.length?{surface:formatSurfaceText(surface)}:{}),todos:new CommanderTodos(this.store,id).list(t.g.id),platform:t.progress,park:JSON.parse(String(this.store.db.prepare('SELECT data FROM legion_tasks WHERE project_id=? AND task_key=?').get(id,t.g.taskKey!)?.data??'{}')).park??null}
+          const allFacts=scoped.nodes<Fact>(id,['fact'],{limit:40,order:'newest'}).filter(f=>f.id!==t.g.originId).map(f=>({id:f.id,title:f.title,...(f.superseded?{superseded:f.superseded.reason}:{})}))
+          const negativeAll=allFacts.filter(f=>isNegativeFactTitle(f.title))
+          const positiveFacts=allFacts.filter(f=>!isNegativeFactTitle(f.title)).slice(0,15)
+          const negativeFacts=negativeAll.slice(0,8)
+          return {taskKey:t.g.taskKey,graph:{id:t.g.id,taskKey:t.g.taskKey,title:t.g.title,originId:t.g.originId,goalId:t.g.goalId,plannerStatus:t.g.planner?.status??null},goal:{id:goalNode.id,status:goalNode.status,description:goalNode.description},steps:steps.filter(s=>s.graphId===t.g.id).map(s=>({id:s.id,status:s.status,role:s.role,goalId:s.goalId,...(s.coverage?{coverage:s.coverage}:{}),description:s.description.length>160?s.description.slice(0,160)+'…':s.description,factIds:s.factIds})),runs:runs.filter(r=>r.graphId===t.g.id).map(r=>({id:r.id,stepId:r.stepId,status:r.status,worker:r.worker,...(r.error?{error:r.error}:{}),...(r.failureCode?{failureCode:r.failureCode}:{})})),facts:[...positiveFacts,...negativeFacts],...(negativeFacts.length?{negativeFactCount:negativeAll.length}:{}),...(surface.nodes.length?{surface:formatSurfaceText(surface)}:{}),todos:new CommanderTodos(this.store,id).list(t.g.id),platform:t.progress,park:JSON.parse(String(this.store.db.prepare('SELECT data FROM legion_tasks WHERE project_id=? AND task_key=?').get(id,t.g.taskKey!)?.data??'{}')).park??null}
         })}:{})}
   }
 
@@ -586,9 +590,11 @@ export class LegionStore {
       delete data.startPending
       const park:TaskPark={at:now(),parkReason:reason,resumeCondition,resumeWhen,baseline:{correct:platform?.correct_flag_count??null,completed:platform?.is_completed??null,instance:JSON.stringify(data.platformInstance??null),factSeq:graph?.factSeq??0},ready:false}
       const parkCount=(typeof data.parkCount==='number'?data.parkCount:0)+(alreadyParked?0:1)
+      const currentHosts=this.store.project(projectId).benchmarkHosts?.[taskKey]??[]
+      const previousHosts=[...new Set([...(Array.isArray(data.previousHosts)?data.previousHosts:[]),...currentHosts])]
       // An unknown execution holds the slot too; the pending release is what settles it.
       const release=!!taskGraph&&(this.store.holdsInstance(projectId,taskGraph)||this.store.runsByStatus('unknown',projectId).some(r=>r.graphId===taskGraph.id))
-      this.store.db.prepare('INSERT INTO legion_tasks VALUES (?,?,?) ON CONFLICT(project_id,task_key) DO UPDATE SET data=excluded.data').run(projectId,taskKey,JSON.stringify({...data,park,parkCount,...(release?{releasePending:true}:{})}))
+      this.store.db.prepare('INSERT INTO legion_tasks VALUES (?,?,?) ON CONFLICT(project_id,task_key) DO UPDATE SET data=excluded.data').run(projectId,taskKey,JSON.stringify({...data,park,parkCount,...(previousHosts.length?{previousHosts}:{}),...(release?{releasePending:true}:{})}))
       this.store.forGraph(projectId,graph!.id).event(projectId,'legion.parked',null,{taskKey,reason,resumeCondition,resumeWhen})
       return steps
     })
@@ -624,7 +630,7 @@ export class LegionStore {
         if(interrupted){run.status='paused';run.endedAt=null;delete run.cancelReason;this.store.saveRun(run);step.endedAt=null}
         step.status = cancel?'cancelled':interrupted?'paused':'pending'; delete step.parkReason; delete step.resumeCondition
         this.store.saveNode(step,cancel?cancelReason:null); this.store.event(projectId, cancel?'step.cancelled':'step.reactivated', step, { reason })
-        if(interrupted&&instanceApi)this.message(projectId,'commander',run.id,'MESSAGE','本题从搁置恢复，沿用原会话进度继续。靶机容器可能已重建：以 currentTargets 为准，先核对旧 shell、登录态和靶机上的文件是否还在，失效的重新建立；已确证的结论不重做。')
+        if(interrupted&&instanceApi)this.message(projectId,'commander',run.id,'MESSAGE','本题从搁置恢复，沿用原会话进度继续。靶机容器可能已重建：严格以 currentTargets 为准，oldTargets 与 excludedTargets 严禁访问（可能已分配他题）；先按攻击链交接卡核对并重建失效的 shell/隧道/落地文件（注意内网 .2/.3/.4 角色可能漂移），已确证结论与已交 Flag 不重做。')
       }
       return steps
     })

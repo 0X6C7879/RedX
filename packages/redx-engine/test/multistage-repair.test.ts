@@ -92,7 +92,9 @@ test('effective Native missions require discriminating experiments and preserve 
   }
   for(const mode of ['benchmark','standard'] as const)for(const planning of [false,true]) {
     const prompt=legionMission(executorRole(mode),mode,planning)
-    for(const rule of ['需要交互 stdin 才用 terminal','不跨 Run','WebShell/SSH/TCP 通道直接复用','bash 一次性命令','长命令用 run_in_background'])assert(prompt.includes(rule),rule)
+    const channelRule=mode==='benchmark'?'benchmark 下统一用 bash 执行与复用通道，无 webshell/c2 专用工具':'WebShell/SSH/TCP 通道直接复用'
+    for(const rule of ['需要交互 stdin 才用 terminal','不跨 Run',channelRule,'bash 一次性命令','长命令用 run_in_background'])assert(prompt.includes(rule),rule)
+    if(mode==='benchmark')assert(!prompt.includes('WebShell/SSH/TCP 通道直接复用'))
   }
 })
 

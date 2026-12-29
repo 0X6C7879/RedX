@@ -4,6 +4,7 @@ bin/
 # Cloned repos (SecLists, PayloadsAllTheThings, etc.)
 wordlists/*
 !wordlists/flag_hunting.txt
+!wordlists/enterprise-weak-passwords.txt
 !wordlists/seclists.sparse
 payloads/
 poc/

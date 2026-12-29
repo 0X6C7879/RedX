@@ -11,6 +11,7 @@ export function extractOutput(text: string, contentType = '') {
 }
 
 export const DEFAULT_TOOL_TEXT_LIMIT = 12_000
+export const TRACE_INDEX_TEXT_LIMIT = 4_000
 
 const BOUNDED_NON_EXEC_TOOLS = new Set([
   'knowledge_search',
@@ -29,6 +30,12 @@ export function shouldBoundNonExecTool(name: string, args?: unknown): boolean {
     return !(args && typeof args === 'object' && 'id' in args && Boolean((args as { id?: unknown }).id))
   }
   return BOUNDED_NON_EXEC_TOOLS.has(name)
+}
+
+function effectiveLimit(name: string, args: unknown, fallback: number): number {
+  const input = args && typeof args === 'object' ? args as Record<string, unknown> : undefined
+  const isTraceIndex = (name === 'legion_read_run' || name === 'legion_inspect' && input?.action === 'run') && input?.eventId === undefined
+  return isTraceIndex ? Math.min(fallback, TRACE_INDEX_TEXT_LIMIT) : fallback
 }
 
 function continuationHint(name: string): string {
@@ -64,7 +71,7 @@ export function boundNonExecResult<R extends { content: ContentBlock[]; details?
   if (output.isError || !shouldBoundNonExecTool(name, args)) return output
   const first = output.content[0]
   if (output.content.length !== 1 || !first || first.type !== 'text' || typeof first.text !== 'string') return output
-  const bounded = boundedToolText(first.text, { maxChars, hint: continuationHint(name) })
+  const bounded = boundedToolText(first.text, { maxChars: effectiveLimit(name, args, maxChars), hint: continuationHint(name) })
   if (!bounded.truncated) return output
   return { ...output, content: [{ ...first, text: bounded.text }] as R['content'] }
 }

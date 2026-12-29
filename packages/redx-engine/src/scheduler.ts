@@ -16,6 +16,10 @@ export type RunTask = (context: TaskContext) => Promise<void>
 export type SelectWorker = (worker: Worker, activity: Run['activity'], step?: TaskAssignment) => Worker | undefined
 type Active = { run: Run; abort: AbortController; completion: Promise<void> }
 
+export const STUCK_TASK_RUN_THRESHOLD = 15
+export const STUCK_TASK_TOKEN_THRESHOLD = 25_000_000
+export const STUCK_PLANNER_COOLDOWN_MS = 60_000
+
 export function capacityFull(config:EngineConfig,worker:Pick<Worker,'name'|'maxRunning'>|undefined,projectId:string|undefined,runs:Pick<Run,'worker'|'projectId'>[],commands:{workerName?:string;projectId:string}[]):'worker'|'project'|'projects'|null {
   if(worker&&runs.filter(r=>r.worker===worker.name).length+commands.filter(c=>c.workerName===worker.name).length>=worker.maxRunning)return 'worker'
   if(projectId!==undefined) {
@@ -77,6 +81,17 @@ export class Scheduler {
     }).filter((w): w is Worker => !!w && w.enabled && (!step.nextWorker || w.name===step.nextWorker) && !!w.roles?.includes(role) && (!resume || w.name === resume.worker && w.backend === resume.backend) && !capacityFull(this.config,w,undefined,active,commands))
       .sort((a,b) => a.priority-b.priority || Number(b.name===preferred)-Number(a.name===preferred) || count(a.name)-count(b.name) || a.name.localeCompare(b.name))[0]
   }
+  /** Detects benchmark tasks burning excessive runs or tokens since last flag progress so we throttle them to 1 concurrent step and cool down stuck planners. */
+  private isTaskThrottled(projectId: string, graphId: string | null | undefined, taskKey: string | null | undefined): boolean {
+    if (!graphId || !taskKey) return false
+    const row = this.store.stmt('SELECT data FROM legion_tasks WHERE project_id=? AND task_key=?').get(projectId, taskKey) as { data: string } | undefined
+    const since = row ? (JSON.parse(String(row.data)).flagProgressAt ?? '') : ''
+    const stats = this.store.stmt(`SELECT COUNT(*) AS runs,
+      COALESCE(SUM(COALESCE(json_extract(data,'$.inputTokens'),0)+COALESCE(json_extract(data,'$.outputTokens'),0)+COALESCE(json_extract(data,'$.cacheReadTokens'),0)+COALESCE(json_extract(data,'$.cacheWriteTokens'),0)),0) AS tokens
+      FROM runs WHERE project_id=? AND graph_id=? AND (?='' OR COALESCE(json_extract(data,'$.startedAt'),'')>=?)`)
+      .get(projectId, graphId, since, since) as { runs: number; tokens: number }
+    return Number(stats.runs) >= STUCK_TASK_RUN_THRESHOLD || Number(stats.tokens) >= STUCK_TASK_TOKEN_THRESHOLD
+  }
   private dispatch() {
     if (this.maintenance) return
     for (const task of this.running.values()) {
@@ -115,27 +130,76 @@ export class Scheduler {
             activeQuestions.add(step.graphId)
           }
         }
+        const runningByGraph = new Map<string, number>()
+        for (const r of active) if (r.projectId === project.id && r.graphId) runningByGraph.set(r.graphId, (runningByGraph.get(r.graphId) ?? 0) + 1)
+        const isFreshGraph = (graphId: string | null | undefined) => !!graphId && (runningByGraph.get(graphId) ?? 0) === 0
         const rawSteps=this.store.nodes<Step>(project.id,['step'],{statuses:['pending','paused']}).filter(s=>!s.deleted&&!s.replacementPending&&(isReportStep(s)||project.status==='active'&&openGoals.has(s.goalId)))
-        const steps=rawSteps.sort((a,b)=>(project.mode==='benchmark' && questionLimit!==null && activeQuestions.size<questionLimit ? Number(activeQuestions.has(a.graphId))-Number(activeQuestions.has(b.graphId)) : 0)||b.priority-a.priority||a.createdAt.localeCompare(b.createdAt)||a.id.localeCompare(b.id))
+        const steps=rawSteps.sort((a,b)=>(project.mode==='benchmark' ? Number(!isFreshGraph(a.graphId))-Number(!isFreshGraph(b.graphId)) : 0)||(project.mode==='benchmark' && questionLimit!==null && activeQuestions.size<questionLimit ? Number(activeQuestions.has(a.graphId))-Number(activeQuestions.has(b.graphId)) : 0)||b.priority-a.priority||a.createdAt.localeCompare(b.createdAt)||a.id.localeCompare(b.id))
         const planners=this.store.projectGraphs(project.id).map(g=>g.planner).filter((p):p is GraphPlanner=>!!p&&['pending','paused'].includes(p.status)&&openGoals.has(p.goalId))
-        const queue:TaskAssignment[]=[...planners,...steps]
+          .sort((a,b)=>project.mode==='benchmark' ? Number(!isFreshGraph(a.graphId))-Number(!isFreshGraph(b.graphId)) : 0)
+        // Prioritize tasks with 0 running Runs ahead of already-running tasks so fresh lightweight tasks never starve behind multi-step heavy tasks.
+        const freshQueue:TaskAssignment[]=[...planners.filter(p=>isFreshGraph(p.graphId)),...steps.filter(s=>isFreshGraph(s.graphId))]
+        const busyQueue:TaskAssignment[]=[...planners.filter(p=>!isFreshGraph(p.graphId)),...steps.filter(s=>!isFreshGraph(s.graphId))]
+        const queue:TaskAssignment[]=project.mode==='benchmark' ? [...freshQueue, ...busyQueue] : [...planners, ...steps]
         const runs=this.store.runs(project.id,{statuses:['paused']})
         const capacities=new Map<Step['graphId'],ReturnType<Store['planningCapacity']>>()
+        const throttledGraphs=new Map<string,boolean>()
+        const graphThrottled=(graphId:string|null|undefined,taskKey:string|null|undefined)=>{
+          if(project.mode!=='benchmark'||!graphId)return false
+          let hit=throttledGraphs.get(graphId)
+          if(hit===undefined){hit=this.isTaskThrottled(project.id,graphId,taskKey);throttledGraphs.set(graphId,hit)}
+          return hit
+        }
+        const bootingTasks = new Set<string>()
+        if (project.mode === 'benchmark') {
+          for (const taskKey of pendingStarts(this.store, project.id)) {
+            const row = this.store.stmt('SELECT data FROM legion_tasks WHERE project_id=? AND task_key=?').get(project.id, taskKey) as { data: string } | undefined
+            const data = row ? JSON.parse(String(row.data)) : {}
+            if (!data.startFailures) bootingTasks.add(taskKey)
+          }
+        }
+        const projectLoad=()=>active.filter(r=>r.projectId===project.id).length+commands.filter(c=>c.projectId===project.id).length
+        const stepHasCapacity=(item:TaskAssignment,reserved:boolean)=>{
+          if(isGraphPlannerRole(item.role)||reserved)return true
+          const effectiveMax=graphThrottled(item.graphId,item.taskKey)?(this.config.maxSteps===null?1:Math.min(this.config.maxSteps,1)):this.config.maxSteps
+          if(!capacities.has(item.graphId))capacities.set(item.graphId,this.store.planningCapacity(project.id,effectiveMax,item.graphId??undefined))
+          return capacities.get(item.graphId)!.remainingSteps!==0
+        }
+        const plannerReadyAt=(item:GraphPlanner)=>{
+          let readyAt=this.store.plannerWakeAt(item)
+          if(graphThrottled(item.graphId,item.taskKey)&&item.graphId){
+            const lastPlan=this.store.forGraph(project.id,item.graphId).runs(project.id,{activity:'plan',limit:1})[0]
+            const endedMs=lastPlan?.endedAt?Date.parse(lastPlan.endedAt):0
+            if(endedMs>0)readyAt=Math.max(readyAt,endedMs+STUCK_PLANNER_COOLDOWN_MS)
+          }
+          return readyAt
+        }
+        const hasFreshNeed = () => project.mode==='benchmark' && freshQueue.some(item=>{
+          if(!isFreshGraph(item.graphId))return false
+          if(questionLimit!==null&&!activeQuestions.has(item.graphId)&&activeQuestions.size>=questionLimit)return false
+          if(!isGraphPlannerRole(item.role)&&!this.store.stepReady(item as Step))return false
+          const reserved=runs.some(r=>r.stepId===item.id&&r.activity==='execute')
+          if(!stepHasCapacity(item,reserved))return false
+          if(holding.has(item.graphId))return !!item.taskKey&&bootingTasks.has(item.taskKey)
+          const readyAt=isGraphPlannerRole(item.role)?plannerReadyAt(item as GraphPlanner):(item as Step).retryAfter??0
+          if(readyAt>Date.now())return false
+          const resume=item.status==='paused'?runs.find(r=>isGraphPlannerRole(item.role)?r.activity==='plan'&&r.graphId===item.graphId:r.stepId===item.id):undefined
+          return !!this.select(resume,item,active,commands)
+        })
         for(const step of queue) {
           if(holding.has(step.graphId))continue
           if(project.mode==='benchmark' && questionLimit!==null && !activeQuestions.has(step.graphId) && activeQuestions.size>=questionLimit)continue
           if(!isGraphPlannerRole(step.role)&&!this.store.stepReady(step as Step))continue
+          // Reserve the last project worker slot for a launchable or actively-booting fresh task rather than letting an already-busy task take every slot.
+          if(project.mode==='benchmark'&&!isFreshGraph(step.graphId)&&this.config.maxProjectWorkers>=2&&projectLoad()>=this.config.maxProjectWorkers-1&&hasFreshNeed())continue
           const reserved=runs.some(r=>r.stepId===step.id&&r.activity==='execute')
-          if(!isGraphPlannerRole(step.role)&&!reserved) {
-            if(!capacities.has(step.graphId))capacities.set(step.graphId,this.store.planningCapacity(project.id,this.config.maxSteps,step.graphId??undefined))
-            if(capacities.get(step.graphId)!.remainingSteps===0)continue
-          }
-          const readyAt=isGraphPlannerRole(step.role)?this.store.plannerWakeAt(step as GraphPlanner):step.retryAfter??0
+          if(!stepHasCapacity(step,reserved))continue
+          const readyAt=isGraphPlannerRole(step.role)?plannerReadyAt(step as GraphPlanner):step.retryAfter??0
           if(readyAt>Date.now()){nextWakeAt=Math.min(nextWakeAt,readyAt);continue}
           const resume=step.status==='paused'?runs.find(r=>isGraphPlannerRole(step.role)?r.activity==='plan'&&r.graphId===step.graphId:r.stepId===step.id):undefined
           const worker=this.select(resume,step,active,commands);if(!worker)continue
           const run=isGraphPlannerRole(step.role)?this.store.forGraph(project.id,step.graphId!).claim(project.id,'plan',worker):this.store.claim(project.id,'execute',worker,step.id)
-          active.push(run);this.launch(run,worker);progress=true
+          active.push(run);if(run.graphId)runningByGraph.set(run.graphId,(runningByGraph.get(run.graphId)??0)+1);this.launch(run,worker);progress=true
           if(project.mode==='benchmark'&&questionLimit!==null)activeQuestions.add(step.graphId)
           if(!isGraphPlannerRole(step.role)&&!reserved){
             const capacity=capacities.get(step.graphId)
@@ -164,7 +228,17 @@ export class Scheduler {
     this.running.set(run.id, task)
     task.completion = (async () => {
       let status: RunStatus = 'succeeded', error: string | null = null
-      try { await this.execute({ store: run.graphId ? this.store.forGraph(run.projectId,run.graphId) : this.store.forProject(run.projectId), run, worker: workerSnapshot, config, signal: abort.signal, currentMaxSteps: () => this.config.maxSteps }) }
+      try {
+        const currentMaxSteps = () => {
+          const project = this.store.project(run.projectId)
+          if (project.mode === 'benchmark' && run.graphId) {
+            const taskKey = this.store.projectGraph(run.projectId, run.graphId).taskKey
+            if (this.isTaskThrottled(run.projectId, run.graphId, taskKey)) return this.config.maxSteps === null ? 1 : Math.min(this.config.maxSteps, 1)
+          }
+          return this.config.maxSteps
+        }
+        await this.execute({ store: run.graphId ? this.store.forGraph(run.projectId,run.graphId) : this.store.forProject(run.projectId), run, worker: workerSnapshot, config, signal: abort.signal, currentMaxSteps })
+      }
       catch (reason) { status = 'failed'; error = reason instanceof Error ? reason.message : String(reason) }
       finally {
         try {

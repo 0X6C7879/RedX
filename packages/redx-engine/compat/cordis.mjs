@@ -15,7 +15,8 @@ import { createEngine } from '../src/index.ts'
 import { createPlanGuard } from '../src/plan-guard.ts'
 import { taskTodoOwner } from '../src/legion-todos.ts'
 import { efficiencyToolAvailable, graphTools, activityPrompt, activityLimits, graphUpdate, livePlan, currentTargets, launchContext, reportContext, runMock, LIVE_PLAN_CONTEXT_ORDER } from '../src/runner.ts'
-import { verbTools, verbToolAvailable, resourceTools, projectRemotePrerequisites, remoteToolPrereqSatisfied } from '../src/capability-verbs.ts'
+import { formatAttackChainCard, formatCredentialsFileContent, harvestWorkspaceHits, writeCredentialsFile } from '../src/reusable-state.ts'
+import { BENCHMARK_HIDDEN_PLUGINS, verbTools, verbToolAvailable, resourceTools, projectRemotePrerequisites, remoteToolPrereqSatisfied } from '../src/capability-verbs.ts'
 import { PluginManager, registerPluginRoutes } from '../../redx-dsh/lib/plugins.js'
 import { load, repoRoot } from '../../redx-dsh/lib/loader.js'
 import { mountExecutionTools } from '../../redx-dsh/lib/execution-tools.js'
@@ -29,6 +30,21 @@ import { probeModel, discoverModels, admitToolImages } from './llm.mjs'
 
 export const name = 'redx-node'
 export const inject = ['webServer']
+
+const PLANNER_CONCLUDE_BLOCKED_TOOLS = new Set([
+  'read', 'fgs_query', 'evidence_query', 'legion_inspect',
+  'read_graph', 'read_graph_delta', 'read_surface', 'legion_read_run',
+  'legion_board', 'legion_roster', 'legion_triggers', 'evidence_read', 'project_evidence_read',
+  'legion_experience', 'legion_experience_search',
+])
+
+/** During conclude_timeout, stop a Planner from burning its wrap-up window on more trace/graph reads so STATE always commits via legion_plan_done. */
+export function plannerConcludeReadGuard(isConcludeOnly) {
+  return exec => {
+    if (!isConcludeOnly() || !PLANNER_CONCLUDE_BLOCKED_TOOLS.has(exec.name)) return undefined
+    return rewriteToolNames('已进入收尾窗口，禁止继续只读查询；请立即根据已知结论保存 STATE 并调用 legion_plan_done 结束本轮。')
+  }
+}
 
 export function executionEvidenceReadGuard(directory, cwd, ...extraRoots) {
   return exec => {
@@ -243,7 +259,10 @@ export async function apply(ctx, options) {
     if (!shared) throw new Error('Cordis domain service is unavailable')
     const step = store.assignment(run)
     const reporting = isReportStep(step), planning = step?.role === 'general' || step?.role === 'planner'
-    const task = { usage: { inputTokens: run.inputTokens, outputTokens: run.outputTokens, cacheReadTokens: run.cacheReadTokens, cacheWriteTokens: run.cacheWriteTokens }, type: executionRole(store.project(run.projectId).mode,step?.role), projectId: run.projectId, intentId: run.stepId ?? undefined,
+    const mode = store.project(run.projectId).mode
+    const pluginAvailable = id => manager.running(id) && !(mode === 'benchmark' && BENCHMARK_HIDDEN_PLUGINS.has(id))
+    const runVerbRuntime = mode === 'benchmark' ? { operations: engine.operations, isAdapterAvailable: pluginAvailable } : verbRuntime
+    const task = { usage: { inputTokens: run.inputTokens, outputTokens: run.outputTokens, cacheReadTokens: run.cacheReadTokens, cacheWriteTokens: run.cacheWriteTokens }, type: executionRole(mode,step?.role), projectId: run.projectId, intentId: run.stepId ?? undefined,
       worker: worker.name, sessionId: run.id, server: options.server }
     if (!shared.presets.has(task.type)) throw new Error(`Cordis task preset ${task.type} is disabled`)
     const cwd = run.workspaceRoot ?? path.join(config.workspaceRoot, run.projectId); await mkdir(cwd, { recursive: true })
@@ -283,18 +302,39 @@ export async function apply(ctx, options) {
         agent.model.select({ provider: route, model: worker.model, ...(effort ? { reasoningEffort: effort } : {}) })
       }
       let refreshMcp=()=>{}, refreshExecutionTools=async()=>{}
-      const c2ListenerReady = () => projectRemotePrerequisites(verbRuntime, run.projectId).hasC2Listener
+      const c2ListenerReady = () => mode !== 'benchmark' && projectRemotePrerequisites(runVerbRuntime, run.projectId).hasC2Listener
       let lastHasC2Listener = !reporting && !planning ? c2ListenerReady() : false
       if (!reporting && !planning) {
+        const creds = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: step?.taskKey }) : []
+        let lastCredsContent = formatCredentialsFileContent(creds)
+        let lastCredsFile = lastCredsContent ? writeCredentialsFile(cwd, creds) : null
         // Skills mount DSH-natively from the project root skills catalog; the
         // agent discovers and loads them through the skill tool on demand.
-        scoped = await mountExecutionTools(scoped, { task, cwd, sessionRoot: runtime.sessionRoot, skillsDir: runtime.skillsDir, toolsDir: path.join(repoRoot, 'tools'), available: id => manager.running(id),
+        scoped = await mountExecutionTools(scoped, { task, cwd, sessionRoot: runtime.sessionRoot, skillsDir: runtime.skillsDir, toolsDir: path.join(repoRoot, 'tools'), available: pluginAvailable,
           toolEnabled: name => platformToolEnabled(engine, name, task.type) && (!(name === 'c2_payload' || name.startsWith('c2_payload_')) || c2ListenerReady()),
           onRefresh: refresh => { refreshExecutionTools=refresh } })
+        if (scoped.get('shellEnv')) {
+          scoped.get('shellEnv').register({
+            name: 'redx-creds-file',
+            variables: { DSH_CREDS_FILE: { description: 'Path to materialized plaintext credentials file (.redx-creds.txt) for this task' } },
+            resolve: () => {
+              const latest = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: step?.taskKey }) : []
+              const content = formatCredentialsFileContent(latest)
+              if (content && content !== lastCredsContent) {
+                lastCredsFile = writeCredentialsFile(cwd, latest)
+                lastCredsContent = content
+              }
+              return lastCredsFile ? { DSH_CREDS_FILE: lastCredsFile } : {}
+            },
+          })
+        }
       }
       if (!reporting && !planning) refreshMcp=mountMcpRoleTools(scoped,ctx)
       if (reporting || planning) scoped.tools.restrict({ allow: planning ? ['read'] : [] })
-      if (planning) scoped.tools.guard(planningRead)
+      if (planning) {
+        scoped.tools.guard(planningRead)
+        scoped.tools.guard(plannerConcludeReadGuard(() => concludeOnly))
+      }
       if (!reporting) {
         mountLegionContext(scoped,ctx,{store,legion:engine.legion,run,message})
         scoped.on('agent/error',({error})=>{task.failure=error;store.transaction(()=>{const current=store.run(run.id);current.failureCode=normalizeFailureCode(error);store.saveRun(current)})})
@@ -322,22 +362,22 @@ export async function apply(ctx, options) {
           if (result.terminate) execution.concludeTurn?.()
           return result
         } })
-      const liveVerbs = !reporting && !planning ? verbTools(context, verbRuntime) : []
-      const resources = !reporting && !planning ? resourceTools(context,verbRuntime) : []
+      const liveVerbs = !reporting && !planning ? verbTools(context, runVerbRuntime) : []
+      const resources = !reporting && !planning ? resourceTools(context,runVerbRuntime) : []
       let registrations=[],signature=''
       refreshLiveTools = () => {
         const raw=engine.configuration.resolvedSnapshot().raw
         const owner=!!step&&taskTodoOwner(step,store)
-        const prereqs=!reporting&&!planning?projectRemotePrerequisites(verbRuntime,run.projectId):null
+        const prereqs=!reporting&&!planning&&mode!=='benchmark'?projectRemotePrerequisites(runVerbRuntime,run.projectId):null
         const key=stableJson([raw.tool_settings??null,owner,manager.list().map(p=>[p.id,p.status]).sort((a,b)=>a[0].localeCompare(b[0])),prereqs?[prereqs.hasChannel,prereqs.hasPivotFoothold,prereqs.hasRemoteTask]:null])
         if(key===signature)return
         for(const dispose of registrations)dispose()
         const fresh=graphTools(context,finishActivity)
-        const isAllowed=(name,settings,currentPrereqs)=>toolAllowed(settings,name,task.type)&&efficiencyToolAvailable(context,name)&&verbToolAvailable(verbRuntime,name)&&(!currentPrereqs||remoteToolPrereqSatisfied(name,currentPrereqs))
+        const isAllowed=(name,settings,currentPrereqs)=>toolAllowed(settings,name,task.type)&&efficiencyToolAvailable(context,name)&&verbToolAvailable(runVerbRuntime,name)&&(!currentPrereqs||remoteToolPrereqSatisfied(name,currentPrereqs))
         const domains=domainTools([...fresh,...resources,...liveVerbs],name=>isAllowed(name,raw.tool_settings,prereqs))
         registrations=domains.map(t=>registerTool({...t,execute:(id,args,signal)=>{
           const original=originalTool(t.name,args?.action),settings=engine.configuration.resolvedSnapshot().raw.tool_settings
-          const currentPrereqs=!reporting&&!planning?projectRemotePrerequisites(verbRuntime,run.projectId):null
+          const currentPrereqs=!reporting&&!planning&&mode!=='benchmark'?projectRemotePrerequisites(runVerbRuntime,run.projectId):null
           if(!toolAllowed(settings,t.name,task.type)||original&&!isAllowed(original,settings,currentPrereqs))throw new Error('Tool action is disabled')
           return t.execute(id,args,signal)
         }}))
@@ -367,7 +407,7 @@ export async function apply(ctx, options) {
         await refreshExecutionTools(); refreshMcp(); refreshLiveTools()
       })
       refreshLiveTools()
-      scoped.tools.guard(exec => !verbToolAvailable(verbRuntime, exec.name) ? 'Capability adapter is disabled' : undefined)
+      scoped.tools.guard(exec => !verbToolAvailable(runVerbRuntime, exec.name) ? 'Capability adapter is disabled' : undefined)
     }
     sessionEventHandlers.set(run.id, (_session, event) => {
       recordRunEvent(store, run, task, event)
@@ -431,7 +471,12 @@ export async function apply(ctx, options) {
       notices.cursor = Math.max(notices.cursor, pendingGraphNotice(handle.agent)?.update.cursor ?? 0)
       if (!reporting && step?.role) legionMailbox = attachLegionMailbox(ctx, engine.legion, { projectId: run.projectId, actor: run.id, sessionId: run.id, agent: handle.agent, message, closing: () => finished || signal.aborted })
       if (reporting) prompt(JSON.stringify({ ...(resume ? { continue: true } : {}), ...reportContext(store, run, step.reportFindingId??step.sourceIds[0]) }))
-      else prompt(resume ? JSON.stringify({continue:true,...(planning ? launchContext(store,run.id,context.currentMaxSteps?context.currentMaxSteps():config.maxSteps,true) : currentTargets(store,run.projectId,step?.taskKey))}) : JSON.stringify(launchContext(store, run.id,
+      else if (resume) {
+        const targets = currentTargets(store,run.projectId,step?.taskKey)
+        const resumeChain = !planning && run.graphId && targets.oldTargets?.length ? formatAttackChainCard(store.getAttackChain(run.projectId, run.graphId), store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: step?.taskKey }), { restarted: true }) : ''
+        prompt(JSON.stringify({continue:true,...(planning ? launchContext(store,run.id,context.currentMaxSteps?context.currentMaxSteps():config.maxSteps,true) : { ...targets, ...(resumeChain ? { attackChain: resumeChain } : {}) })}))
+      }
+      else prompt(JSON.stringify(launchContext(store, run.id,
         context.currentMaxSteps ? context.currentMaxSteps() : config.maxSteps)))
       // Changes committed during activation remain in the event log until this scan.
       steer(run.projectId)
@@ -440,13 +485,15 @@ export async function apply(ctx, options) {
       if (!finished && !task.failure && !signal.aborted) {
         concludeOnly = true
         const concludeLead = timedOut ? '已进入超时收尾' : '尚未调用收尾工具结束本轮'
-        prompt(rewriteToolNames(planning ? '结束本轮：检查新 Fact/Output，保持缺证 Todo 未完，存 STATE 并调 legion_plan_done；不等执行者，不伪造 Fact。' : reporting ? `${concludeLead}。仅据已读真实证据完成报告，缺项标未验证，调 update_finding_report 保存；不重探/伪造。` : run.activity === 'execute'
+        const localHits = !planning && !reporting ? harvestWorkspaceHits(cwd, { includeSelf: true, includeSiblings: false, maxLines: 8, maxChars: 900 }) : []
+        const hitsNote = localHits.length ? `\n[自动回收] 工作目录日志检测到疑似命中行（务必核实并提交 Fact/凭据/Flag）：\n${localHits.join('\n')}` : ''
+        prompt(rewriteToolNames(planning ? '已进入收尾窗口（只读查询已禁用）：勿再查 Trace/图，直接据已知结论保持缺证 Todo 未完，存 STATE 并立即调 legion_plan_done；不等执行者，不伪造 Fact。' : reporting ? `${concludeLead}。仅据已读真实证据完成报告，缺项标未验证，调 update_finding_report 保存；不重探/伪造。` : run.activity === 'execute'
           ? taskTodoOwner(step,store)
             ? store.forGraph(run.projectId,run.graphId).nodes(run.projectId,['step'],{statuses:['pending','running','paused']}).some(s=>s.id!==step.id&&!s.deleted)
               ? `${concludeLead}：仍有同伴 Soldier，勿取消整题 Goal；将确证交 Fact，按需 legion_handoff 交接；未解决留容器。`
               : `${concludeLead}：将确证交 Fact，手上的 Flag 立即提交；未解决就用 legion_handoff 写明确证/失败/精确下一步交接，保留容器，不伪造。仅攻击面确证耗尽才用 legion_task_stop，它会永久取消整题。`
             : `${concludeLead}：有真实 Fact 再调 finish_step；故障且无目标证据传 finish_step({status:"failed",summary:原因})，不伪造。`
-          : '仅处理已交付证据、存 STATE 并结束本轮。'))
+          : '仅处理已交付证据、存 STATE 并结束本轮。') + hitsNote)
         await wait(limits.concludeTimeout)
       }
       if(task.failure&&!signal.aborted)throw task.failure

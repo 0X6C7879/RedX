@@ -4,7 +4,7 @@ import {Store} from '../src/store.ts'
 import {graphTools} from '../src/runner.ts'
 import {legionTools} from '../src/legion-tools.ts'
 import {CommanderTodos} from '../src/legion-todos.ts'
-import {resourceTools} from '../src/capability-verbs.ts'
+import {resourceTools,verbTools} from '../src/capability-verbs.ts'
 import type {EngineConfig, LegionRole} from '../src/types.ts'
 
 test('fixed role schemas preserve planning ownership',()=>{
@@ -31,7 +31,9 @@ test('fixed role schemas preserve planning ownership',()=>{
      assert.equal(names.includes('legion_goal'),false)
      assert.equal(names.includes('submit_finding'),mode==='standard')
      const resources=resourceTools(context,{operations:{}} as any).map(t=>t.name)
-     assert(resources.includes('resource_register'))
+     const verbs=verbTools(context,{operations:{}} as any).map(t=>t.name)
+     if(mode==='benchmark'){assert.deepEqual(resources,[]);assert.deepEqual(verbs,[])}
+     else assert(resources.includes('resource_register'))
     }
     store.finishRun(run.id,'cancelled')
    }

@@ -13,6 +13,7 @@ import { EventEmitter } from 'node:events'
 import { promisify } from 'node:util'
 import { CONTEXT_FACT_SQL, INERT_SCAN_CREATOR, PLANNER_IGNORED_EVENT_SQL, factTitle, nodeContent } from './graph-content.ts'
 import { assertSurfaceStatus, normalizeSurfaceHandle, surfacePrefix } from './surface.ts'
+import { mergeAttackChain, normalizeCredentialInput, resolveCredentialScope, type AttackChainCard, type CredentialInput, type CredentialScope, type TaskCredential } from './reusable-state.ts'
 import { cacheHitRate } from './token-usage.ts'
 import { activeEvidence, DEFAULT_TACTICS, HttpError, integer, now, requiredText, isScopeId } from './types.ts'
 import type { Activity, Evidence, Fact, Finding, Goal, Graph, GraphEvent, GraphNode, Input, Json, LegionAssignment, Project, ProjectGraph, Run, Step, Worker, GraphPlanner, TaskAssignment, EngineConfig, Tactics, SurfaceEdge, SurfaceGraph, SurfaceMarkInput, SurfaceNode, SurfaceReadFilter, SurfaceStatus, SurfaceUpsertResult } from './types.ts'
@@ -45,7 +46,7 @@ export interface StepUpdate { description?: string; sourceIds?: string[]; goalId
 function graphEventPayload(payload: unknown, observation = false): Record<string, Json> {
   if (!payload || typeof payload !== 'object') return {}
   const values = payload as Record<string, unknown>, result: Record<string, Json> = {}
-  for (const key of ['runId', 'targetId', 'reason', 'mode', 'graphId', 'goalId', 'factSeq', 'endedSeq', 'evidenceSeq', 'hintSeq', 'criticalSeq', 'baseRevision', 'retryAfter', 'version', 'planVersion', 'taskKey', 'difficulty', 'messageId', 'type', 'sender', 'receiver', 'cancelReason', 'accepted', ...(observation ? ['projectId', 'stepId', 'commit', 'dirty', 'treeHash', 'skillsHash', 'configHash', 'profileHash', 'reasoningEffort', 'thinkingBudget', 'recordedAt', 'error', 'status', 'failureCode', 'timedOut', 'endedAt', 'observedAt'] : [])]) {
+  for (const key of ['runId', 'targetId', 'reason', 'mode', 'graphId', 'goalId', 'factSeq', 'endedSeq', 'evidenceSeq', 'hintSeq', 'criticalSeq', 'baseRevision', 'retryAfter', 'version', 'planVersion', 'taskKey', 'difficulty', 'messageId', 'type', 'sender', 'receiver', 'cancelReason', 'accepted', 'stalledMinutes', ...(observation ? ['projectId', 'stepId', 'commit', 'dirty', 'treeHash', 'skillsHash', 'configHash', 'profileHash', 'reasoningEffort', 'thinkingBudget', 'recordedAt', 'error', 'status', 'failureCode', 'timedOut', 'endedAt', 'observedAt'] : [])]) {
     const value = values[key]
     if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) result[key] = value as Json
   }
@@ -296,6 +297,30 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_cold_digests_graph
         ON cold_digests(project_id, graph_id, created_at);
+      CREATE TABLE IF NOT EXISTS task_credentials (
+        project_id    TEXT    NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        graph_id      TEXT    NOT NULL,
+        task_key      TEXT    NOT NULL,
+        id            TEXT    NOT NULL,
+        username      TEXT    NOT NULL,
+        secret        TEXT    NOT NULL,
+        kind          TEXT    NOT NULL DEFAULT 'password' CHECK (kind IN ('password', 'key', 'token')),
+        source        TEXT    NOT NULL DEFAULT '',
+        verified_on   TEXT    NOT NULL DEFAULT '[]',
+        tried_targets TEXT    NOT NULL DEFAULT '[]',
+        created_at    INTEGER NOT NULL,
+        updated_at    INTEGER NOT NULL,
+        PRIMARY KEY (project_id, task_key, username, secret)
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_credentials_project
+        ON task_credentials(project_id, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS attack_chains (
+        project_id  TEXT    NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        graph_id    TEXT    NOT NULL,
+        data        TEXT    NOT NULL,
+        updated_at  INTEGER NOT NULL,
+        PRIMARY KEY (project_id, graph_id)
+      );
     `)
     if(importCriticalKeys) for(const row of this.db.prepare('SELECT id,data FROM projects').all()){const project=JSON.parse(String(row.data));for(const key of project.criticalSignals ?? [])this.db.prepare('INSERT OR IGNORE INTO critical_keys VALUES (?,?)').run(String(row.id),String(key))}
     this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('schema', '2')
@@ -1115,6 +1140,89 @@ export class Store {
       edges.push({ src: row.src, dst: row.dst, rel: row.rel, createdAt: Number(row.created_at) })
     }
     return { nodes, edges }
+  }
+  upsertCredentials(projectId: string, items: CredentialInput[], options?: { graphId?: string; taskKey?: string }): { saved: TaskCredential[]; count: number } {
+    if (!Array.isArray(items) || !items.length) throw new HttpError(422, 'Provide at least one credential item')
+    return this.transaction(() => {
+      this.writable(projectId)
+      const graphId = this.resolveSurfaceGraphId(projectId, options?.graphId)
+      const graph = this.projectGraph(projectId, graphId)
+      const taskKey = options?.taskKey ?? graph.taskKey ?? graphId
+      const ts = Date.now()
+      const existingStmt = this.stmt('SELECT id,source,verified_on,tried_targets,created_at FROM task_credentials WHERE project_id=? AND task_key=? AND username=? AND secret=?')
+      const upsertStmt = this.stmt(`INSERT INTO task_credentials(project_id,graph_id,task_key,id,username,secret,kind,source,verified_on,tried_targets,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(project_id,task_key,username,secret) DO UPDATE SET
+          kind=excluded.kind,
+          source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE task_credentials.source END,
+          verified_on=excluded.verified_on,
+          tried_targets=excluded.tried_targets,
+          updated_at=excluded.updated_at`)
+      const saved: TaskCredential[] = []
+      for (const raw of items) {
+        const clean = normalizeCredentialInput(raw)
+        const prev = existingStmt.get(projectId, taskKey, clean.user, clean.secret) as { id: string; source: string; verified_on: string; tried_targets: string[]; created_at: number } | undefined
+        const id = prev ? String(prev.id) : this.next(projectId, 'cred', 'cred_')
+        const prevVerified = prev ? JSON.parse(String(prev.verified_on)) as string[] : []
+        const prevTried = prev ? JSON.parse(String(prev.tried_targets)) as string[] : []
+        const verifiedOn = [...new Set([...prevVerified, ...clean.verifiedOn])].slice(0, 32)
+        const triedTargets = [...new Set([...prevTried, ...clean.triedTargets])].slice(0, 32)
+        const createdAt = prev ? Number(prev.created_at) : ts
+        const source = clean.source || (prev ? String(prev.source) : '')
+        upsertStmt.run(projectId, graphId, taskKey, id, clean.user, clean.secret, clean.kind, source, JSON.stringify(verifiedOn), JSON.stringify(triedTargets), createdAt, ts)
+        saved.push({ id, taskKey, graphId, user: clean.user, secret: clean.secret, kind: clean.kind, source, verifiedOn, triedTargets, createdAt, updatedAt: ts })
+      }
+      return { saved, count: saved.length }
+    })
+  }
+  listCredentials(projectId: string, options?: { graphId?: string; taskKey?: string; scope?: CredentialScope }): TaskCredential[] {
+    const project = this.project(projectId)
+    const scope = options?.scope ?? resolveCredentialScope(project.mode)
+    const resolvedGraphId = options?.graphId ?? this.graphScope
+    const taskKey = options?.taskKey ?? (resolvedGraphId ? this.projectGraph(projectId, resolvedGraphId).taskKey ?? resolvedGraphId : undefined)
+    if (scope === 'task' && !taskKey) return []
+    const rows = scope === 'task'
+      ? this.stmt('SELECT * FROM task_credentials WHERE project_id=? AND task_key=? ORDER BY (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey!)
+      : this.stmt('SELECT * FROM task_credentials WHERE project_id=? ORDER BY (task_key=?) DESC, (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey ?? '')
+    const dedup = new Set<string>()
+    const result: TaskCredential[] = []
+    for (const row of rows as Array<Record<string, unknown>>) {
+      const user = String(row.username), secret = String(row.secret)
+      const key = `${user}\0${secret}`
+      if (dedup.has(key)) continue
+      dedup.add(key)
+      result.push({
+        id: String(row.id),
+        taskKey: String(row.task_key),
+        graphId: String(row.graph_id),
+        user,
+        secret,
+        kind: String(row.kind) as TaskCredential['kind'],
+        source: String(row.source ?? ''),
+        verifiedOn: JSON.parse(String(row.verified_on ?? '[]')),
+        triedTargets: JSON.parse(String(row.tried_targets ?? '[]')),
+        createdAt: Number(row.created_at),
+        updatedAt: Number(row.updated_at),
+      })
+    }
+    return result
+  }
+  getAttackChain(projectId: string, graphId?: string): AttackChainCard | null {
+    this.project(projectId)
+    const resolved = this.resolveSurfaceGraphId(projectId, graphId)
+    const row = this.stmt('SELECT data FROM attack_chains WHERE project_id=? AND graph_id=?').get(projectId, resolved) as { data: string } | undefined
+    return row ? JSON.parse(String(row.data)) as AttackChainCard : null
+  }
+  upsertAttackChain(projectId: string, patch: Partial<AttackChainCard>, options?: { graphId?: string }): AttackChainCard {
+    return this.transaction(() => {
+      this.writable(projectId)
+      const resolved = this.resolveSurfaceGraphId(projectId, options?.graphId)
+      const existing = this.getAttackChain(projectId, resolved)
+      const next = mergeAttackChain(existing, patch)
+      this.stmt('INSERT INTO attack_chains(project_id,graph_id,data,updated_at) VALUES (?,?,?,?) ON CONFLICT(project_id,graph_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at')
+        .run(projectId, resolved, JSON.stringify(next), Date.now())
+      return next
+    })
   }
   private markStepSurfacesInProgress(step: Step) {
     if (!step.surfaceHandles?.length || !step.graphId) return

@@ -8,7 +8,7 @@ import { graphTools, efficiencyToolAvailable } from '../src/runner.ts'
 import { legionTools } from '../src/legion-tools.ts'
 import { CommanderTodos } from '../src/legion-todos.ts'
 import { chatTools, ChatStore } from '../src/chat.ts'
-import { resourceTools, verbTools, verbToolAvailable } from '../src/capability-verbs.ts'
+import { BENCHMARK_HIDDEN_PLUGINS, resourceTools, verbTools, verbToolAvailable } from '../src/capability-verbs.ts'
 import { mount } from '../../redx-dsh/lib/loader.js'
 import { mountExecutionTools } from '../../redx-dsh/lib/execution-tools.js'
 import { toolAllowed } from '../src/console-api.ts'
@@ -41,10 +41,13 @@ export async function inspectToolCatalog(ctx, engine, manager, runtime) {
     await mountExecutionTools(toolScope.ctx, { task: { type: 'soldier' }, cwd,
       sessionRoot: cwd, skillsDir: runtime.skillsDir, available: () => true,
       onSchemas(plugin, tools) {
-        for (const role of executionRoles) add(tools.map(tool => ({ ...tool, redx: !!tool.redx })), { role },
+        const roles = BENCHMARK_HIDDEN_PLUGINS.has(plugin) ? [executorRole('standard')] : executionRoles
+        for (const role of roles) add(tools.map(tool => ({ ...tool, redx: !!tool.redx })), { role },
           () => plugin === 'redx-core' || available(plugin))
       } })
     for (const mode of ['standard', 'benchmark']) {
+      const modeAvailable = id => available(id) && !(mode === 'benchmark' && BENCHMARK_HIDDEN_PLUGINS.has(id))
+      const modeVerbs = mode === 'benchmark' ? { operations: engine.operations, isAdapterAvailable: modeAvailable } : verbs
       const project = store.createProject({ mode, title: 'Schema inspection', origin: 'tsecbench Schema inspection', goal: 'Inspect definitions', bootstrap: false }).project
       add(legionTools(store, 'commander', project.id, () => {}, config, new CommanderTodos(store, project.id)), { role: coordinatorRole(mode) })
       for (const role of MODE_ROLES[mode].slice(1)) {
@@ -52,12 +55,12 @@ export async function inspectToolCatalog(ctx, engine, manager, runtime) {
         const step = role===plannerRole(mode)?(mode==='benchmark'?store.addPlanner(project.id,graph.id,{description:'Inspect definitions',sourceIds:[graph.originId]}):null):store.forGraph(project.id, graph.id).addStep(project.id, { role, taskKey: role, description: 'Inspect definitions', sourceIds: [graph.originId], goalId: graph.goalId })
         const worker = { name: 'schema', backend: 'mock' }
         const run = role===plannerRole(mode)?store.forGraph(project.id,graph.id).claim(project.id,'plan',worker):store.claim(project.id, 'execute', worker, step.id)
-        const context = { store, run, worker, config, signal: new AbortController().signal, featureAvailable: available }
+        const context = { store, run, worker, config, signal: new AbortController().signal, featureAvailable: modeAvailable }
         const graphSchemas = graphTools(context, () => {})
         add(graphSchemas, { role }, tool => efficiencyToolAvailable(context, tool.name))
         if (role !== plannerRole(mode)) {
-          add(resourceTools(context, verbs), { role })
-          add(verbTools(context, verbs), { role }, tool => verbToolAvailable(verbs, tool.name))
+          add(resourceTools(context, modeVerbs), { role })
+          add(verbTools(context, modeVerbs), { role }, tool => verbToolAvailable(modeVerbs, tool.name))
         }
         store.finishRun(run.id, 'cancelled')
       }

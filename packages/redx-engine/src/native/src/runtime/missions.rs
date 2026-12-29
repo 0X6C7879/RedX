@@ -16,7 +16,7 @@ const PLANNING: &str = "规划（Goal→SubGoal→Step）：\n\
 - maxSteps 是本图并发上限，不是尝试总数；running/paused/unknown 占槽，pending 不占，remainingSteps 为空槽。\n\n\
 TodoList：由你独自维护，TodoWrite({todos}) 整表替换，每个 SubGoal 或真实阶段一项。留存 Fact 实际满足 acceptance 才能 completed，Step 结束/工具成功/消息都不算。每个未完 Todo ";
 const PLANNER_ROUND: &str = "每轮：\n\
-- 每轮是新 Session，STATE、TodoList、overview 与 triggers 已预取，直接决策；仅恢复的 paused Run 给 frontier 增量。要验收、查失败/超时/未知结果或折叠的冷节点时，才按 ID 用 read_graph/legion_read_run 回看，不通读 Trace。\n\
+- 每轮是新 Session，STATE、TodoList、overview 与 triggers 已预取，直接决策；仅恢复的 paused Run 给 frontier 增量。要验收、查失败/超时/未知结果或折叠的冷节点时，才按 ID 用 read_graph/legion_read_run 回看（单轮 legion_read_run 不超过 2 次，严禁逐条通读历史 Run）。\n\
 - 运行中收到 FGS 信号，用 legion_triggers 从上次 cursor 读增量，不重读 overview。有新进展、外部输入或停滞会自动唤醒你，不等 Soldier。\n\
 - 被推翻或外推过度的 Fact 用 legion_supersede_fact 作废，不在其上续派。证据用 project_evidence_read，或 read 本题产物目录（../ 下各 Run）；不代造 Fact，源项目经验须在目标重验。\n\
 - 结束：按本轮结果整份重写 STATE（已弃方向及原因/未知结果/未完指令/长期约束/精确下一步），调 legion_plan_done({state})。攻击面确证耗尽才用 legion_task_stop。";
@@ -25,8 +25,8 @@ const EXECUTOR_RULES: &str = "\n\
 - 有真实 Fact 后用 finish_step({summary}) 结束，结果自动汇总给规划者；紧急阻塞或跨分工协调才发消息给 taskPlanner。\n\
 - 模型/API/工具故障且无目标证据时，用 finish_step({status:\"failed\",summary}) 如实结束，不伪造 Fact。\n\
 - 发现旧 Fact 有误，新增纠正 Fact，写明旧 ID、矛盾和证据。";
-const FACT: &str = "Fact（submit_fact）：确证即交，不攒。只交增量结论：新入口/凭据/版本/漏洞触发，或带条件的实测否定；不交过程输出、重复项和工具故障。title 写带关键条件的结论，不超出实测（测了身份 A 访问 /admin 返回 403，就只写身份 A）；host:port、版本、凭据、约束写 description；完整输出存成文件填 evidence.path。";
-const EXECUTION: &str = "执行：默认用 bash 一次性命令或脚本；已建立的 WebShell/SSH/TCP 通道直接复用；需要交互 stdin 才用 terminal（若启用，不跨 Run）。长命令用 run_in_background 等通知，不用 nohup/sleep 轮询。产物存当前工作目录，用相对路径。执行契约的 parallelSteps 是同伴在做的方向，不重复。宿主为 ";
+const FACT: &str = "Fact（submit_fact）：确证即交，不攒。只交增量结论：新入口/凭据/版本/漏洞触发，或带条件的实测否定；不交过程输出、重复项和工具故障。title 写带关键条件的结论，不超出实测（测了身份 A 访问 /admin 返回 403，就只写身份 A）；description≤1200字仅写 host:port、版本、结论与排除依据，完整输出/测试矩阵存文件填 evidence.path。拿下明文凭据用 record_credential 入库，拿下立足点/隧道/新跳数用 update_attack_chain 记参数化($TARGET)复现命令。";
+const EXECUTION: &str = "执行：默认用 bash 一次性命令或脚本；已建立的 WebShell/SSH/TCP 通道直接复用；需要交互 stdin 才用 terminal（若启用，不跨 Run）。长命令用 run_in_background 等通知，不用 nohup/sleep 轮询。产物存当前工作目录，用相对路径。执行契约的 parallelSteps 是同伴在做的方向，不重复。\n认证探测按序分层：① 先试启动上下文 credentials / .redx-creds.txt（$DSH_CREDS_FILE）横向扫全部已发现服务；② 有文件读/RCE 先读配置、.env、初始化脚本、源码连接串与备份取明文；③ 无验证码 HTTP 登录面优先用 $REDX_WORDLISTS_DIR/enterprise-weak-passwords.txt + 产品/域名衍生（≤300 组）快测完再判否定；④ 慢速服务（SSH 等）限 ≤50 组高信号试探，无明确线索禁止跑大字典 rockyou 或百万级离线穷举。宿主为 ";
 const EXECUTION_END: &str = "，命令按宿主实际工具写（不假定 GNU timeout/grep），远端系统单独辨认。";
 
 // Benchmark mode (commander / general / soldier)
@@ -41,7 +41,7 @@ const STEP_SOLDIER: &str = "你是 SOLDIER（Step Executor），只执行分配�
 const STEP_SOLDIER_FLAG: &str = "\n\
 - 拿到 Flag 立即 submit_flag，全部通过后引擎自动收尾。";
 const INSTANCE: &str = "\n\
-- 自行启动本题实例；容量 409、启动慢、调度暂缓都是临时阻塞：发 HELP 给 commander，期间继续其他方向，前提未变不重试，不清理他题实例。";
+- 自行启动本题实例；容量 409、启动慢、调度暂缓都是临时阻塞：发 HELP 给 commander，期间继续其他方向，前提未变不重试，不清理他题实例。严禁访问 excludedTargets（同网段他题实例）与 oldTargets（已失效旧 IP）；外网入口仅限 currentTargets，不盲扫宿主同网段邻居，只经本题立足点探测私有内网。";
 
 // Standard mode (main / planner / worker)
 const PLANNER: &str = "你是 PLANNER，本 Project 唯一 Planner：只规划和派 Step，不执行任务，实测和外部搜索都写进 Step 由 Worker 完成。全局资源与用户交互问题发消息给 commander（即 Main）。各 SubGoal 证据汇聚、根 Goal 确证后用 legion_update_goal 验收。Finding 不会自动出报告，需要时用 legion_report 请求。";
@@ -76,10 +76,18 @@ fn mission(
         .join("\n\n")
     };
     let executor = |orders: &str, fact: &str, read: &str| {
+        let exec = if mode == "benchmark" {
+            EXECUTION.replace(
+                "已建立的 WebShell/SSH/TCP 通道直接复用",
+                "benchmark 下统一用 bash 执行与复用通道，无 webshell/c2 专用工具",
+            )
+        } else {
+            EXECUTION.to_string()
+        };
         [
             orders,
             fact,
-            &format!("{EXECUTION}{platform}{EXECUTION_END}"),
+            &format!("{exec}{platform}{EXECUTION_END}"),
             read,
             surface,
             BOUNDARY,

@@ -267,7 +267,7 @@ test('projectRemotePrerequisites gates post-exploitation domains by project reso
   }
 })
 
-test('live DSH Worker session hides post-exploitation domains initially and unlocks them on the next step after resource creation', { timeout: 60000 }, async () => {
+test('live DSH Standard Worker session hides post-exploitation domains initially and unlocks them on the next step after resource creation', { timeout: 60000 }, async () => {
   const { spawn } = await import('node:child_process')
   const { createServer: createNetServer } = await import('node:net')
   const { mkdirSync, symlinkSync, writeFileSync } = await import('node:fs')
@@ -314,14 +314,13 @@ test('live DSH Worker session hides post-exploitation domains initially and unlo
     writeFileSync(path.join(root, '.redx', 'plugins.json'), JSON.stringify({ version: 1, enabled: ['redx-c2', 'redx-webshell'] }))
     cfg.commit(cfg.read().revision, raw => {
       raw.providers = { fixture: { api: 'openai-completions', base_url: `http://127.0.0.1:${(model.address() as { port: number }).port}/v1`, api_key: 'fixture', models: [{ id: 'fixture', context_window: 100000, max_tokens: 512, reasoning: 'off', reasoning_efforts: false }] } }
-      raw.workers = [{ name: 'soldier', roles: ['soldier'], provider: 'fixture', model: 'fixture', max_running: 1 }]
+      raw.workers = [{ name: 'worker', roles: ['worker'], provider: 'fixture', model: 'fixture', max_running: 1 }]
     })
     const store = new Store(path.join(root, '.redx', 'engine.db'))
-    const project = store.createProject({ mode: 'benchmark', title: 'Dynamic unlock', origin: 'local fixture', goal: 'verify dynamic unlock', bootstrap: false }).project
-    const graph = store.createGraph(project.id, { taskKey: 'unlock', title: 'unlock', origin: 'local fixture', goal: 'verify dynamic unlock' })
+    const project = store.createProject({ mode: 'standard', title: 'Dynamic unlock', origin: 'local fixture', goal: 'verify dynamic unlock', bootstrap: false }).project
+    const graph = store.projectGraphs(project.id)[0]
     const scoped = store.forGraph(project.id, graph.id)
-    store.addPlanner(project.id, graph.id, { description: 'general', sourceIds: [graph.originId] })
-    const step = scoped.addStep(project.id, { role: 'soldier', taskKey: 'unlock', description: 'verify dynamic unlock', sourceIds: [graph.originId], goalId: graph.goalId })
+    const step = scoped.addStep(project.id, { role: 'worker', taskKey: 'unlock', description: 'verify dynamic unlock', sourceIds: [graph.originId], goalId: graph.goalId })
     store.close()
 
     const freePort = await new Promise<number>((resolve, reject) => {
@@ -358,6 +357,87 @@ test('live DSH Worker session hides post-exploitation domains initially and unlo
       assert.equal(turn2.has(unlocked), true, `turn 2 must unlock ${unlocked}; toolResults=${JSON.stringify(toolResults)}`)
     }
     assert.equal(turn2.has('remote_task'), false, 'remote_task stays hidden until an operation task exists')
+  } finally {
+    if (child) { const done = new Promise(resolve => child!.once('close', resolve)); child.kill('SIGTERM'); await done }
+    model.closeAllConnections()
+    await new Promise<void>(resolve => model.close(() => resolve()))
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('live DSH Benchmark Soldier session hides webshell, c2, pivot, remote and resource tools even with plugins enabled', { timeout: 60000 }, async () => {
+  const { spawn } = await import('node:child_process')
+  const { createServer: createNetServer } = await import('node:net')
+  const { mkdirSync, symlinkSync, writeFileSync } = await import('node:fs')
+  const { setTimeout: delay } = await import('node:timers/promises')
+  const { Configuration } = await import('../src/config.ts')
+  const { Store } = await import('../src/store.ts')
+  const repo = path.resolve(import.meta.dirname, '../../..')
+  const root = mkdtempSync(path.join(os.tmpdir(), 'redx-bm-hidden-'))
+  symlinkSync(path.join(repo, 'static'), path.join(root, 'static'))
+  symlinkSync(path.join(repo, 'skills'), path.join(root, 'skills'))
+  const seenTools: string[][] = []
+  let child: ReturnType<typeof spawn> | undefined, logs = '', failure: unknown
+  const model = createServer(async (req, res) => {
+    try {
+      let raw = ''; for await (const chunk of req) raw += chunk
+      const body = JSON.parse(raw)
+      seenTools.push((body.tools ?? []).map((t: any) => t.function.name) as string[])
+      const toolCalls = seenTools.length === 1
+        ? [{ index: 0, id: 'tc-proof', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'printf checked > proof.txt', description: 'Write fixture proof' }) } }]
+        : seenTools.length === 2
+          ? [{ index: 0, id: 'tc-fact', type: 'function', function: { name: 'fgs_publish', arguments: JSON.stringify({ action: 'fact', title: 'checked', description: 'tool list captured', evidence: [{ path: 'proof.txt' }] }) } }]
+          : [{ index: 0, id: 'tc-finish', type: 'function', function: { name: 'finish_step', arguments: JSON.stringify({ summary: 'verified benchmark tool exclusion' }) } }]
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.end('data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta: { tool_calls: toolCalls }, finish_reason: 'tool_calls' }] }) + '\n\ndata: [DONE]\n\n')
+    } catch (error) { failure = error; res.writeHead(500); res.end(String(error)) }
+  })
+  try {
+    await new Promise<void>(resolve => model.listen(0, '127.0.0.1', resolve))
+    const cfg = new Configuration(root); cfg.initialize()
+    mkdirSync(path.join(root, '.redx'), { recursive: true })
+    writeFileSync(path.join(root, '.redx', 'plugins.json'), JSON.stringify({ version: 1, enabled: ['redx-c2', 'redx-webshell', 'redx-pivot'] }))
+    cfg.commit(cfg.read().revision, raw => {
+      raw.providers = { fixture: { api: 'openai-completions', base_url: `http://127.0.0.1:${(model.address() as { port: number }).port}/v1`, api_key: 'fixture', models: [{ id: 'fixture', context_window: 100000, max_tokens: 512, reasoning: 'off', reasoning_efforts: false }] } }
+      raw.workers = [{ name: 'soldier', roles: ['soldier'], provider: 'fixture', model: 'fixture', max_running: 1 }]
+    })
+    const store = new Store(path.join(root, '.redx', 'engine.db'))
+    const project = store.createProject({ mode: 'benchmark', title: 'BM hidden', origin: 'local fixture', goal: 'verify hidden tools', bootstrap: false }).project
+    const graph = store.createGraph(project.id, { taskKey: 'bm', title: 'bm', origin: 'local fixture', goal: 'verify hidden tools' })
+    const scoped = store.forGraph(project.id, graph.id)
+    store.addPlanner(project.id, graph.id, { description: 'general', sourceIds: [graph.originId] })
+    const step = scoped.addStep(project.id, { role: 'soldier', taskKey: 'bm', description: 'verify hidden tools', sourceIds: [graph.originId], goalId: graph.goalId })
+    store.close()
+    const freePort = await new Promise<number>((resolve, reject) => {
+      const probe = createNetServer()
+      probe.once('error', reject)
+      probe.listen(0, '127.0.0.1', () => {
+        const port = (probe.address() as { port: number }).port
+        probe.close(err => err ? reject(err) : resolve(port))
+      })
+    })
+    child = spawn(process.execPath, [path.join(repo, 'scripts/run-redx-node.mjs'), '--root', root, '--host', '127.0.0.1', '--port', String(freePort)], {
+      cwd: repo, env: { ...process.env, DSH_HOME: path.join(root, '.dsh'), REDX_DATA_ROOT: path.join(root, '.redx'), REDX_SOURCE_ROOT: repo, REDX_DSH_ROOT: repo }, stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    for (const stream of [child.stdout, child.stderr]) stream?.on('data', chunk => { logs += chunk })
+    let stepStatus = ''
+    for (let i = 0; i < 200; i++) {
+      if (failure) throw failure
+      if (seenTools.length >= 3) {
+        const db = new Store(path.join(root, '.redx', 'engine.db'))
+        stepStatus = (db.node(project.id, step.id, 'step') as { status: string }).status
+        db.close()
+        if (stepStatus === 'done') break
+      }
+      await delay(100)
+    }
+    assert.equal(stepStatus, 'done', 'benchmark soldier step should finish cleanly\n' + logs)
+    assert.ok(seenTools.length >= 1, 'expected at least 1 model turn\n' + logs)
+    const names = new Set(seenTools[0])
+    const forbidden = ['webshell_manage', 'c2_manage', 'c2_payload', 'remote_command', 'remote_files', 'remote_task', 'remote_session_probe', 'resource_register', 'resource_list', 'resource_get', 'resource_manage', 'pivot_socks', 'pivot_validate', 'pivot_paths', 'pivot_close', 'pivot_manage']
+    for (const name of forbidden) assert.equal(names.has(name), false, `benchmark soldier must not see ${name}`)
+    assert.deepEqual([...names].filter(name => name.startsWith('remote_file_')), [])
+    assert.equal(names.has('bash'), true)
   } finally {
     if (child) { const done = new Promise(resolve => child!.once('close', resolve)); child.kill('SIGTERM'); await done }
     model.closeAllConnections()

@@ -397,8 +397,12 @@ const wrapDispatch = (runtime: VerbRuntime, context: TaskContext) => async (verb
 
 const HIDDEN_FILE_VERBS = new Set(['remote.file.touch', 'remote.file.list', 'remote.file.mkdir', 'remote.file.stat', 'remote.file.hash', 'remote.file.move', 'remote.file.delete'])
 
+/** Plugins hidden from benchmark mode; standard keeps plugin-controlled availability. */
+export const BENCHMARK_HIDDEN_PLUGINS: ReadonlySet<string> = new Set(['redx-webshell', 'redx-c2', 'redx-pivot'])
+
 /** Tools follow live adapter availability, never Reason declarations. */
 export function verbTools(context: TaskContext, runtime: VerbRuntime): AgentTool[] {
+  if (context.store.project(context.run.projectId).mode === 'benchmark') return []
   const dispatch = wrapDispatch(runtime, context)
   return verbRegistry.filter(verb => !HIDDEN_FILE_VERBS.has(verb.id)).filter(verb => verb.id === 'remote.task' || ADAPTERS.some(adapter => !adapter.stub && adapter.verbs.includes(verb.id)))
     .map(verb => verbTool(toolName(verb.id), verb.description, verb.parameters, async (args, signal) => dispatch(verb.id, args as Record<string, unknown>, signal), verb.id === 'pivot.paths' ? () => true : undefined))
@@ -413,6 +417,7 @@ const registerableKinds = resourceKinds.filter(kind => kind !== 'result')
  * the Web UI resource pages exactly like human-created entries. Replaces the
  * retired redx-resource Cordis plugin. */
 export function resourceTools(context: TaskContext, runtime: VerbRuntime): AgentTool[] {
+  if (context.store.project(context.run.projectId).mode === 'benchmark') return []
   const ops = runtime.operations, worker = { actor_type: 'worker', actor: context.worker.name, worker: context.worker.name, intent_id: context.run.stepId }
   const tools = [
     verbTool('resource_register',

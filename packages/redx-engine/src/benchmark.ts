@@ -211,6 +211,7 @@ const submitting=new Map<string,number>()
 /** Submit one Flag and record the platform verdict before the Worker sees it. */
 export async function submitBenchmarkFlag(store:Store,config:EngineConfig,projectId:string,taskKey:string,flag:string,signal?:AbortSignal,runId?:string) {
   const key=projectId+'\0'+taskKey
+  let completed=false
   submitting.set(key,(submitting.get(key)??0)+1)
   try {
     const adapter=benchmarkAdapter(store,projectId),view=()=>benchmarkPlatformView(store,projectId)[taskKey]
@@ -232,7 +233,7 @@ export async function submitBenchmarkFlag(store:Store,config:EngineConfig,projec
     if(response.correct===true||response.correct===false&&response.duplicate!==true)store.transaction(()=>recordBenchmarkSubmission(store,projectId,taskKey,response,flag))
     const counted=Number.isInteger(response.correct_flag_count)&&Number.isInteger(response.total_flag_count)
     const reconcileError=response.duplicate===true||response.correct===true&&!counted?await reconcile():undefined
-    const completed=store.transaction(()=>{
+    completed=store.transaction(()=>{
       const data=taskData(store,projectId,taskKey),graph=taskGraph(store,projectId,taskKey)
       if(data.platformCompleted===true){
         const run=runId&&graph?store.run(runId):undefined
@@ -241,6 +242,14 @@ export async function submitBenchmarkFlag(store:Store,config:EngineConfig,projec
           if(!scoped.node<Step>(projectId,run.stepId,'step').factIds.length)platformReceipt(scoped,config,projectId,taskKey,run.id)
           // Settled here so automatic finishing never aborts the Run before this result is recorded.
           const step=scoped.node<Step>(projectId,run.stepId,'step');step.status='done';scoped.saveNode(step)
+        }
+        if(graph){
+          const scoped=store.forGraph(projectId,graph.id)
+          const planner=store.projectGraph(projectId,graph.id).planner
+          if(planner&&!['done','cancelled'].includes(planner.status)){planner.status='cancelled';scoped.savePlanner(planner);scoped.event(projectId,'legion.task_finishing',null,{taskKey})}
+          for(const other of scoped.nodes<Step>(projectId,['step']).filter(s=>s.graphId===graph.id&&s.id!==run?.stepId&&!s.deleted&&!isReportStep(s)&&!['done','cancelled'].includes(s.status))){
+            scoped.updateStep(projectId,other.id,{status:'cancelled'},'platform_completed')
+          }
         }
         return true
       }
@@ -262,6 +271,7 @@ export async function submitBenchmarkFlag(store:Store,config:EngineConfig,projec
   } finally {
     const left=submitting.get(key)!-1
     if(left)submitting.set(key,left);else submitting.delete(key)
+    if(completed)store.changes.emit('change',projectId)
   }
 }
 
@@ -273,11 +283,14 @@ export async function benchmarkInstance(store:Store,config:EngineConfig,projectI
   const response=await platformQuery(config,projectId,adapter.script,[action,code],signal)
   if(action==='start') {
     if(response.unique_code!==code||!Array.isArray(response.container_addr)||!response.container_addr.length)throw new HttpError(502,'Platform returned an invalid challenge or target list')
-    store.setBenchmarkHosts(projectId,code,targetHosts(response.container_addr))
+    const priorHosts=store.project(projectId).benchmarkHosts?.[code]??[]
+    const nextHosts=targetHosts(response.container_addr)
+    store.setBenchmarkHosts(projectId,code,nextHosts)
     const instance={status:'available',hosts:response.container_addr}
     store.transaction(()=>{
       const data=taskData(store,projectId,code),previousInstance=JSON.stringify(data.platformInstance)
-      saveTaskData(store,projectId,code,{...data,platformInstance:instance,platformObservedAt:now()})
+      const previousHosts=[...new Set([...(Array.isArray(data.previousHosts)?data.previousHosts:[]),...priorHosts].filter(h=>!nextHosts.includes(h)))]
+      saveTaskData(store,projectId,code,{...data,platformInstance:instance,platformObservedAt:now(),...(previousHosts.length?{previousHosts}:{})})
       if(previousInstance!==JSON.stringify(instance))store.event(projectId,'legion.instance_updated',null,{taskKey:code,...instance})
     })
     const graph=taskGraph(store,projectId,code)
@@ -286,10 +299,16 @@ export async function benchmarkInstance(store:Store,config:EngineConfig,projectI
     if(store.project(projectId).mode==='benchmark'&&!store.db.prepare("SELECT 1 FROM events WHERE project_id=? AND type='task.started' AND (graph_id=? OR json_extract(data,'$.taskKey')=?) LIMIT 1").get(projectId,graph?.id??null,code))store.event(projectId,'task.started',null,{projectId,graphId:graph?.id??null,taskKey:code,accepted:null,observedAt:new Date().toISOString()})
   }else {
     if(response?.closed!==true)throw new HttpError(502,'Platform close is unconfirmed; retain instance state and verify before retry',response)
-    store.setBenchmarkHosts(projectId,code)
+    const priorHosts=store.project(projectId).benchmarkHosts?.[code]??[]
     const instance={status:'stopped',hosts:[]}
-    const updated=store.db.prepare("UPDATE legion_tasks SET data=json_set(data,'$.platformInstance',json(?),'$.platformObservedAt',?) WHERE project_id=? AND task_key=? AND json_extract(data,'$.platformInstance.status') IS NOT 'stopped'").run(JSON.stringify(instance),new Date().toISOString(),projectId,code)
-    if(updated.changes)store.event(projectId,'legion.instance_updated',null,{taskKey:code,...instance})
+    store.transaction(()=>{
+      store.setBenchmarkHosts(projectId,code)
+      const data=taskData(store,projectId,code)
+      const previousStatus=data.platformInstance?.status
+      const previousHosts=[...new Set([...(Array.isArray(data.previousHosts)?data.previousHosts:[]),...priorHosts])]
+      saveTaskData(store,projectId,code,{...data,platformInstance:instance,platformObservedAt:now(),...(previousHosts.length?{previousHosts}:{})})
+      if(previousStatus!=='stopped')store.event(projectId,'legion.instance_updated',null,{taskKey:code,...instance})
+    })
   }
   legion.platformEvent(projectId,code,action,response);return response
 }
@@ -337,8 +356,11 @@ async function releaseInstance(store:Store,config:EngineConfig,projectId:string,
   if(!benchmarkAdapter(store,projectId).instanceApi)return true
   if(taskData(store,projectId,taskKey).closeFailures&&!retry)return false
   try {
-    // The listing decides whether something is still running, including CLI-started instances.
-    await discoverBenchmarkTasks(store,config,projectId,signal)
+    const knownLive = (store.project(projectId).benchmarkHosts?.[taskKey]?.length ?? 0) > 0
+    // Skip redundant full listing on normal task completion when we already know this task holds a live instance; keep discovery for parked/retry/CLI-started checks.
+    if (retry || parked || !knownLive) {
+      await discoverBenchmarkTasks(store,config,projectId,signal)
+    }
     const data=taskData(store,projectId,taskKey)
     // A resume during the listing withdraws the park's release.
     if(parked&&!data.releasePending)return false

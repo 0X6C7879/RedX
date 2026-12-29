@@ -157,7 +157,7 @@ export function toolsSectionText(toolsDir: string): string {
     const directory = process.env[variable] ?? path.join(toolsDir, sub)
     if (existsSync(directory)) lines.push(`${text}：$${variable}（${directory}）`)
   }
-  group('wordlists', 'REDX_WORDLISTS_DIR', '字典（SecLists 精简子集、flag_hunting.txt）')
+  group('wordlists', 'REDX_WORDLISTS_DIR', '字典（SecLists 精简子集、enterprise-weak-passwords.txt、flag_hunting.txt）')
   group('payloads', 'REDX_PAYLOADS_DIR', 'Payload 库 PayloadsAllTheThings')
   group('poc', 'REDX_POC_DIR', 'PoC 参考')
   group('bin', 'REDX_TOOLS_BIN', '靶机隧道文件（按目标 OS/arch 选择上传，非本机工具）')
@@ -203,7 +203,7 @@ export async function mountExecutionTools(scoped: ScopedContext, config: Executi
   let shellFiber = await mount(scoped, shellTool, { enableRunInBackground: jobs })
   let background = jobs
   await mount(scoped, `${VENDOR}/fs/fs-observation-policy/lib/index.js`)
-  await mount(scoped, `${VENDOR}/fs/tool-fs/lib/index.js`, { applyPatch: false })
+  await mount(scoped, `${VENDOR}/fs/tool-fs/lib/index.js`, { applyPatch: false, readMaxBytes: 16 * 1024 })
   await mount(scoped, `${VENDOR}/skill/skill/lib/index.js`)
   await mount(scoped, `${VENDOR}/skill/skill-filesystem/lib/index.js`, {
     includeDefaultRoots: false,

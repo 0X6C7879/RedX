@@ -183,10 +183,10 @@ test('read-only RedX tools declare isConcurrencySafe, domainTools forwards it by
  const {graphTools}=await import('../src/runner.ts'),{verbTools,resourceTools}=await import('../src/capability-verbs.ts'),{chatTools}=await import('../src/chat.ts'),{Operations}=await import('../src/operations.ts')
  const store=new Store(':memory:'),ops=new Operations(store,os.tmpdir())
  try{
-  const p=store.createProject({mode:'benchmark',title:'concurrency',origin:'local',goal:'verify'}).project
-  const g=store.createGraph(p.id,{taskKey:'A',title:'A',origin:'local',goal:'verify'}),scoped=store.forGraph(p.id,g.id)
-  const step=scoped.addStep(p.id,{role:'soldier',taskKey:'A',description:'work',sourceIds:[g.originId]}),run=scoped.claim(p.id,'execute',worker,step.id)
-  const ctx={store,run,worker:{...worker,roles:['soldier' as const]},config,signal:new AbortController().signal},runtime={operations:ops}
+  const p=store.createProject({mode:'standard',title:'concurrency',origin:'local',goal:'verify'}).project
+  const g=store.projectGraphs(p.id)[0],scoped=store.forGraph(p.id,g.id)
+  const step=scoped.addStep(p.id,{role:'worker',taskKey:'A',description:'work',sourceIds:[g.originId]}),run=scoped.claim(p.id,'execute',worker,step.id)
+  const ctx={store,run,worker:{...worker,roles:['worker' as const]},config,signal:new AbortController().signal},runtime={operations:ops}
   const {knowledgeTools}=await import('../src/knowledge.ts')
   const all=[...graphTools(ctx,()=>{}),...knowledgeTools('',ctx),...resourceTools(ctx,runtime),...verbTools(ctx,runtime)]
   const domains=domainTools(all)
@@ -209,6 +209,13 @@ test('read-only RedX tools declare isConcurrencySafe, domainTools forwards it by
   assert.equal(chats.find(t=>t.name==='project_query')!.isConcurrencySafe?.({projectId:p.id,kind:'graphs'}),true)
   assert.equal(chats.find(t=>t.name==='project_hint')!.isConcurrencySafe,undefined)
   assert.equal(chats.find(t=>t.name==='commander_message')!.isConcurrencySafe,undefined)
+  // Benchmark hides resource/verb tools entirely.
+  const bm=store.createProject({mode:'benchmark',title:'bm-empty',origin:'local',goal:'verify'}).project
+  const bmGraph=store.createGraph(bm.id,{taskKey:'B',title:'B',origin:'local',goal:'verify'}),bmScoped=store.forGraph(bm.id,bmGraph.id)
+  const bmStep=bmScoped.addStep(bm.id,{role:'soldier',taskKey:'B',description:'work',sourceIds:[bmGraph.originId]}),bmRun=bmScoped.claim(bm.id,'execute',worker,bmStep.id)
+  const bmCtx={store,run:bmRun,worker:{...worker,roles:['soldier' as const]},config,signal:new AbortController().signal}
+  assert.deepEqual(resourceTools(bmCtx,runtime),[])
+  assert.deepEqual(verbTools(bmCtx,runtime),[])
   // Field-level validation errors on verb/resource and chat tools.
   await assert.rejects(resourceTools(ctx,runtime).find(t=>t.name==='resource_get')!.execute('c',{resource_id:''}),error=>{assert.match(String(error),/resource_get.*required: resource_id.*allowed: resource_id.*"path":"\/resource_id"/);return true})
   await assert.rejects(chats.find(t=>t.name==='project_query')!.execute('c',{projectId:p.id,kind:'invalid' as any}),error=>{assert.match(String(error),/project_query.*required: projectId,kind.*allowed:.*"path":"\/kind"/);return true})

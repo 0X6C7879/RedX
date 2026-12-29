@@ -48,5 +48,5 @@ export async function apply(ctx: RuntimeContext): Promise<void> {
   await ctx.plugin(WorkingDirectory.default ?? WorkingDirectory).await()
   await ctx.plugin(WorkingDirectoryContext.default ?? WorkingDirectoryContext).await()
   // Execute shadows these tools with its own filesystem; Reason allows only read.
-  await ctx.plugin(ToolFs.default ?? ToolFs, { applyPatch: false }).await()
+  await ctx.plugin(ToolFs.default ?? ToolFs, { applyPatch: false, readMaxBytes: 16 * 1024 }).await()
 }

@@ -88,6 +88,24 @@ test('redx-spill skips disk writes for small savings or evidence_query, and writ
     assert.equal(saveCalls, 1)
     assert.match(longRes.content[0].text, /相邻相同行已按次数折叠/)
     assert.ok(longRes.content[0].text.length < longRepeated.length)
+
+    // Binary / NUL-heavy output on bash: spills full raw payload and returns sanitized preview without NUL bloat.
+    const nulHeavy = 'ELF\u0000'.repeat(128) + 'visible-marker'
+    const binRes = await runHook('bash', nulHeavy)
+    assert.equal(saveCalls, 2)
+    assert.match(binRes.content[0].text, /检测到二进制\/控制字符输出/)
+    assert.match(binRes.content[0].text, /visible-marker/)
+    assert.ok(!binRes.content[0].text.includes('\u0000'))
+    assert.doesNotMatch(binRes.content[0].text, /Use read with offset\/limit/)
+    assert.match(binRes.content[0].text, /tr '\\0' '\\n' \/ strings \/ xxd/)
+
+    // /proc/1/environ-style ~2.5 KB NUL-delimited text preserves middle entries without truncating at 1024 chars.
+    const envPayload = 'PATH=/usr/bin:/bin\u0000' + 'A=1\u0000'.repeat(300) + 'FLAG=tsec{mid_environ_ok}\u0000' + 'B=2\u0000'.repeat(300) + 'END=1\u0000'
+    assert.ok(envPayload.length > 2400)
+    const envRes = await runHook('bash', envPayload)
+    assert.equal(saveCalls, 3)
+    assert.match(envRes.content[0].text, /FLAG=tsec\{mid_environ_ok\}/)
+    assert.ok(!envRes.content[0].text.includes('\u0000'))
   } finally {
     await ctx.fiber.dispose()
     rmSync(root, { recursive: true, force: true })

@@ -21,13 +21,20 @@ import { validateToolArguments } from './tool-validation.ts'
 import { activeEvidence, HttpError } from './types.ts'
 import { INERT_SCAN_CREATOR, PLANNER_IGNORED_EVENT_SQL, eventViews, nodeContent, nodeView } from './graph-content.ts'
 import { formatSurfaceText } from './surface.ts'
+import { CREDS_FILENAME, formatAttackChainCard, formatCredentialsList, harvestWorkspaceHits, isNegativeFactTitle, writeCredentialsFile, type AttackFoothold, type AttackHop, type CredentialKind } from './reusable-state.ts'
 import { ingestScanFile } from './scan-ingest.ts'
 import { reporterTools } from './reporter.ts'
 import { boundNonExecResult } from './result-summary.ts'
 import { rewriteToolNames } from '../../redx-dsh/src/tool-domains.ts'
 
 const json = (value: unknown): Json => JSON.parse(JSON.stringify(value))
-const result = (value: unknown, terminate = false): AgentToolResult<unknown> => ({ content: [{ type: 'text', text: JSON.stringify(value) }], details: value, ...(terminate ? { terminate: true } : {}) })
+const PREFORMATTED_RESULT = Symbol('redx.preformattedToolResult')
+type PreformattedToolResult = AgentToolResult<unknown> & { [PREFORMATTED_RESULT]: true }
+const preformatted = (text: string, details: unknown): PreformattedToolResult => ({ [PREFORMATTED_RESULT]: true, content: [{ type: 'text', text }], details })
+const isPreformatted = (value: unknown): value is PreformattedToolResult => !!value && typeof value === 'object' && (value as Partial<PreformattedToolResult>)[PREFORMATTED_RESULT] === true
+const result = (value: unknown, terminate = false): AgentToolResult<unknown> => isPreformatted(value)
+  ? { content: value.content, details: value.details, ...(terminate ? { terminate: true } : {}) }
+  : ({ content: [{ type: 'text', text: JSON.stringify(value) }], details: value, ...(terminate ? { terminate: true } : {}) })
 function tool<T extends TSchema>(name: string, description: string, parameters: T, execute: (args: Static<T>, signal?: AbortSignal) => unknown | Promise<unknown>, terminate = false, isConcurrencySafe?: (args: Static<T>) => boolean): AgentTool<T> {
   return { name, label: name, description, parameters, executionMode: 'sequential', ...(isConcurrencySafe ? { isConcurrencySafe } : {}), execute: async (_id, args, signal) => result(await execute(args, signal), terminate) }
 }
@@ -35,9 +42,11 @@ export function efficiencyToolAvailable(context: TaskContext, name: string) {
   return !name.startsWith('knowledge_') || !context.featureAvailable || context.featureAvailable('redx-knowledge')
 }
 
+export const FACT_DESCRIPTION_MAX_CHARS = 1200
+
 const readView = ({ facts, ...node }: ReturnType<Store['readNode']>): Record<string, unknown> => ({ ...nodeView(node), ...(facts ? { facts: facts.map(nodeView) } : {}) })
-/** Listed nodes are already grouped by kind. */
-const listView = (node: GraphNode) => { const { kind: _kind, ...view } = nodeView(nodeContent(node)); return view }
+/** Listed nodes are already grouped by kind; omit run UUIDs from list indexes (still present in readNode by id). */
+const listView = (node: GraphNode) => { const { kind: _kind, producerRunId: _producerRunId, ...view } = nodeView(nodeContent(node)); return view }
 
 export function graphTools(context: TaskContext, finish: (error?: string) => void): AgentTool[] {
   const { run, worker, config, signal } = context
@@ -104,6 +113,57 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
         if (!items.length && !edges.length) throw new HttpError(422, 'Provide at least one item or edge')
         return store.upsertSurface(run.projectId, { items: items.map(i => ({ handle: i.handle, ...(i.status !== undefined ? { status: i.status as SurfaceStatus } : {}) })), edges }, { source: worker.name })
       }),
+      tool('record_credential', "登记已验证有效或从目标配置/源码/DB 读出的明文凭据（去重，拒收一次性 JWT/Flag）；自动向后续 Step 注入并写入 .redx-creds.txt。", Type.Object({
+        credentials: Type.Array(Type.Object({
+          user: Type.Optional(Type.String()),
+          secret: Type.String({ minLength: 1 }),
+          kind: Type.Optional(Type.Union([Type.Literal('password'), Type.Literal('key'), Type.Literal('token')])),
+          source: Type.Optional(Type.String()),
+          verifiedOn: Type.Optional(Type.Array(Type.String())),
+          triedTargets: Type.Optional(Type.Array(Type.String())),
+        }, { additionalProperties: false }), { minItems: 1, maxItems: 32 }),
+      }, { additionalProperties: false }), args => {
+        const res = store.upsertCredentials(run.projectId, args.credentials.map(item => ({ ...item, kind: item.kind as CredentialKind | undefined })), { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
+        if (run.workspaceRoot) {
+          const all = store.listCredentials(run.projectId, { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
+          writeCredentialsFile(run.workspaceRoot, all)
+        }
+        return preformatted(JSON.stringify({ saved: res.count, ids: res.saved.map(c => c.id) }), res)
+      }),
+      tool('list_credentials', "查已沉淀的明文凭据库（按 REDX_CREDENTIAL_SCOPE 隔离）；认证/爆破前优先使用。", Type.Object({}, { additionalProperties: false }), () => {
+        const creds = store.listCredentials(run.projectId, { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
+        return { count: creds.length, credentials: formatCredentialsList(creds, 50) }
+      }, false, () => true),
+      tool('update_attack_chain', "增量更新本题攻击链交接卡（每跳靶标/方式/权限/参数化$TARGET复现命令、当前立足点/隧道与重建方式），供并发同伴与搁置唤醒秒级衔接。", Type.Object({
+        hops: Type.Optional(Type.Array(Type.Object({
+          hop: Type.Integer({ minimum: 1, maximum: 32 }),
+          target: Type.String({ minLength: 1 }),
+          method: Type.String({ minLength: 1 }),
+          access: Type.String({ minLength: 1 }),
+          repro: Type.Optional(Type.String()),
+          outcome: Type.Optional(Type.String()),
+        }, { additionalProperties: false }))),
+        footholds: Type.Optional(Type.Array(Type.Object({
+          name: Type.String({ minLength: 1 }),
+          kind: Type.Union([Type.Literal('webshell'), Type.Literal('shell'), Type.Literal('tunnel'), Type.Literal('session'), Type.Literal('script')]),
+          access: Type.String({ minLength: 1 }),
+          repro: Type.Optional(Type.String()),
+          persistent: Type.Optional(Type.Boolean()),
+        }, { additionalProperties: false }))),
+        notes: Type.Optional(Type.String()),
+      }, { additionalProperties: false }), args => {
+        if (!args.hops?.length && !args.footholds?.length && args.notes === undefined) {
+          throw new HttpError(422, 'Provide at least one of hops, footholds, or notes')
+        }
+        const card = store.upsertAttackChain(run.projectId, { hops: args.hops as AttackHop[] | undefined, footholds: args.footholds as AttackFoothold[] | undefined, notes: args.notes }, { graphId: run.graphId ?? undefined })
+        return preformatted(JSON.stringify({ hops: card.hops.length, footholds: card.footholds.length }), card)
+      }),
+      tool('read_attack_chain', "读取本题紧凑攻击链交接卡（含每跳路径、立足点/隧道、明文凭据与重启复现命令）。", Type.Object({}, { additionalProperties: false }), () => {
+        const card = store.getAttackChain(run.projectId, run.graphId ?? undefined)
+        const creds = store.listCredentials(run.projectId, { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
+        const text = formatAttackChainCard(card, creds)
+        return preformatted(text || '(empty attack chain)', { card, credentials: creds, text })
+      }, false, () => true),
     )
   }
   tools.push(tool('project_evidence_read', "分页读本 Project 校验 Artifact；query 定位首个匹配。", Type.Object({ artifact_id: Type.String({ pattern: '^artifact-[a-f0-9]{64}$' }), offset: Type.Optional(Type.Integer({ minimum: 0 })), query: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })), length: Type.Optional(Type.Integer({ minimum: 1, maximum: 7600 })) }), (args, callSignal) => {
@@ -161,15 +221,29 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
   tools.push(...reporterTools({ ...context, store }, finish).filter(t => reporting || t.name === 'read_execution' || standard && step?.role === executorRole('standard')))
   if (!reporting && !isGraphPlannerRole(step?.role)) {
 
-    tools.push(tool('sync_step', "Step 契约变更后调用一次，绑定并返回最新 Step/Goal/依赖。", Type.Object({}), () => store.syncStep(run.id, store.node<Step>(run.projectId, run.stepId!, 'step').planVersion ?? 1)))
+    tools.push(tool('sync_step', "Step 契约变更后调用一次，绑定并返回最新 Step/Goal/依赖。", Type.Object({}), () => {
+      const synced = store.syncStep(run.id, store.node<Step>(run.projectId, run.stepId!, 'step').planVersion ?? 1)
+      const compact = {
+        step: nodeView(synced.step as unknown as Record<string, unknown>),
+        goals: synced.goals.map(g => nodeView(g as unknown as Record<string, unknown>)),
+        dependencies: synced.dependencies.map(d => nodeView(nodeContent(d, 'summary'))),
+      }
+      return preformatted(JSON.stringify(compact), synced)
+    }))
     tools.push(
-      tool('submit_fact', "发布增量确证 Fact（含带条件实测否定，不含工具/API 故障）。title 带关键条件，description 写精确范围/排除依据，evidence[].path 为工作目录已有文件。", Type.Object({ title: Type.String({ minLength: 1 }), description: Type.String({ minLength: 1 }), evidence: Type.Array(Type.Object({ path: Type.String({ minLength: 1 }), description: Type.Optional(Type.String()) }), { minItems: 1 }) }, { additionalProperties: false }), args => {
+      tool('submit_fact', `发布增量确证 Fact（含带条件实测否定，不含工具/API 故障）。title 带关键条件，description≤${FACT_DESCRIPTION_MAX_CHARS}字仅写结论/范围/凭据/排除依据（完整输出/测试矩阵存文件挂 evidence[].path）。`, Type.Object({ title: Type.String({ minLength: 1 }), description: Type.String({ minLength: 1 }), evidence: Type.Array(Type.Object({ path: Type.String({ minLength: 1 }), description: Type.Optional(Type.String()) }), { minItems: 1 }) }, { additionalProperties: false }), args => {
+        const trimmed = args.description.trim()
+        if (trimmed.length > FACT_DESCRIPTION_MAX_CHARS) {
+          throw new HttpError(422, `Fact description is ${trimmed.length} chars (max ${FACT_DESCRIPTION_MAX_CHARS}); keep only concise conclusions/scope/credentials in description and save full logs or test matrices to workspace files in evidence[].path`)
+        }
         const storage = new ProjectEvidence(store, config.workspaceRoot)
         const evidence = args.evidence.map(item => {
           const source = { path: item.path, description: item.description?.trim() || item.path, runId: run.id }
           return { ...source, artifactId: storage.promoteFile(run.projectId, source, run.workspaceRoot).id }
         })
-        return store.addFact(run.projectId, args.description, { title: args.title, runId: run.id, evidence, creator: worker.name })
+        const fact = store.addFact(run.projectId, trimmed, { title: args.title, runId: run.id, evidence, creator: worker.name })
+        const ack = { id: fact.id, title: fact.title, ...(fact.stepId ? { stepId: fact.stepId } : {}), evidenceCount: fact.evidence.length }
+        return preformatted(JSON.stringify(ack), fact)
       }),
       ...(standard ? [tool('submit_finding', "仅注册本目标已触发且验证的漏洞，不凭版本/CVE/猜测。title 名称、type 类别、description 摘要，severity/assetIds/factIds 保留。仅按 Planner 请求在原 Worker Session 写报告，不自动建报告 Agent；新 Finding 经 FGS 增量通知调度者。", Type.Object({ title: Type.String(), description: Type.String(), type: Type.String(), severity: Type.Union(['critical','high','medium','low'].map(v => Type.Literal(v))), assetIds: Type.Array(Type.String()), factIds: refs }), args => store.addFinding(run.projectId, { ...args, creator: worker.name, runId: run.id }))] : []),
       // Intentionally non-domained (omitted from domain-catalog.json): standalone scanner file-ingestion tool.
@@ -194,7 +268,7 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
   }
   if (!reporting && !isGraphPlannerRole(step?.role) && hasOfflineKnowledge(config, run.projectId)) tools.push(...knowledgeTools(evidenceRoot, context))
   const roleToolNames = new Set(roleTools.map(t => t.name))
-  const plannerTools = new Set(['read_graph','read_graph_delta','read_surface','mark_surface','evidence_read','project_evidence_read', ...roleToolNames])
+  const plannerTools = new Set(['read_graph','read_graph_delta','read_surface','mark_surface','record_credential','list_credentials','update_attack_chain','read_attack_chain','evidence_read','project_evidence_read', ...roleToolNames])
   return tools.filter(t => !isGraphPlannerRole(step?.role) || plannerTools.has(t.name)).map(t => ({ ...t, execute: async (...args) => {
     if (!roleToolNames.has(t.name)) validateToolArguments(t.name, t.parameters, args[1])
     if (!efficiencyToolAvailable(context, t.name)) throw new Error('Efficiency tool plugin is disabled')
@@ -285,10 +359,20 @@ export function reportContext(store: Store, run: Run, findingId: string) {
 }
 /** A Benchmark task Graph's origin only names the question; the evaluation and how to reach it come from the Project. */
 const benchmarkContext=(store:Store,projectId:string):{benchmark?:string}=>store.project(projectId).mode==='benchmark'?{benchmark:store.scopeFact(projectId).description}:{}
-export const currentTargets=(store:Store,projectId:string,taskKey?:string|null):{currentTargets?:string[]}=>{
+export const currentTargets=(store:Store,projectId:string,taskKey?:string|null):{currentTargets?:string[];excludedTargets?:string[];oldTargets?:string[]}=>{
   if(!taskKey||store.project(projectId).mode!=='benchmark')return {}
-  const hosts=store.project(projectId).benchmarkHosts?.[taskKey]
-  return hosts?.length?{currentTargets:hosts}:{}
+  const allHosts=store.project(projectId).benchmarkHosts??{}
+  const hosts=allHosts[taskKey]
+  const ownSet=new Set(hosts??[])
+  const excluded=[...new Set(Object.entries(allHosts).filter(([key])=>key!==taskKey).flatMap(([,list])=>list??[]).filter(h=>!ownSet.has(h)))].sort()
+  const row=store.db.prepare('SELECT data FROM legion_tasks WHERE project_id=? AND task_key=?').get(projectId,taskKey) as {data:string}|undefined
+  const previous:string[]=row?((JSON.parse(String(row.data)).previousHosts)??[]):[]
+  const oldTargets=[...new Set(previous.filter(h=>!ownSet.has(h)))].sort()
+  return {
+    ...(hosts?.length?{currentTargets:hosts}:{}),
+    ...(excluded.length?{excludedTargets:excluded}:{}),
+    ...(oldTargets.length?{oldTargets}:{}),
+  }
 }
 
 function executionContext(store:Store,run:Run) {
@@ -303,10 +387,23 @@ function executionContext(store:Store,run:Run) {
     .all(run.projectId,run.graphId??null,run.graphId??null,run.stepId,run.stepId).map(row => JSON.parse(String(row.data)) as Input) : []
   // A prerequisite on another Goal path is outside this Step's read_graph slice, so its Facts are delivered here.
   const prerequisiteFacts = step && 'dependsOn' in step ? (step.dependsOn ?? []).flatMap(id=>store.node<Step>(run.projectId,id,'step').factIds).filter(id=>activeEvidence(store.node<Fact>(run.projectId,id,'fact'))) : []
+  const targets = currentTargets(store,run.projectId,step?.taskKey)
+  const creds = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: step?.taskKey }) : []
+  const chainCard = run.graphId ? store.getAttackChain(run.projectId, run.graphId) : null
+  const progressInfo = store.project(run.projectId).mode === 'benchmark' && step?.taskKey ? benchmarkPlatformView(store, run.projectId)[step.taskKey] : undefined
+  const progressText = progressInfo ? `${progressInfo.correct_flag_count ?? '?'}/${progressInfo.flag_count ?? '?'}` : undefined
+  const attackChainText = (chainCard && (chainCard.hops.length || chainCard.footholds.length || chainCard.notes))
+    ? formatAttackChainCard(chainCard, creds, { progress: progressText, restarted: !!targets.oldTargets?.length, includeCredentials: false })
+    : ''
+  const hasFileCreds = !!run.workspaceRoot && creds.some(c => c.kind !== 'key')
+  const recentBackgroundHits = run.workspaceRoot ? harvestWorkspaceHits(run.workspaceRoot, { includeSelf: false, includeSiblings: true }) : []
   // Keep static task identity/scope/dependencies ahead of volatile per-round state for prompt-cache alignment.
   return { projectId: run.projectId, graphId: run.graphId, ...benchmarkContext(store,run.projectId), scope: { id: origin.id, description: origin.description },
     ...(step ? { dependencies: [...new Set([...step.sourceIds,...prerequisiteFacts])].filter(id=>id!==origin.id).map(id=>readView(store.readNode(run.projectId,id))) } : {}),
-    ...currentTargets(store,run.projectId,step?.taskKey),
+    ...targets,
+    ...(attackChainText ? { attackChain: attackChainText } : {}),
+    ...(creds.length ? { credentials: formatCredentialsList(creds, 20), ...(hasFileCreds ? { credsFile: CREDS_FILENAME } : {}) } : {}),
+    ...(recentBackgroundHits.length ? { recentBackgroundHits } : {}),
     ...(run.handoff ? { handoff: { confirmedState: run.handoff, predecessorRunId: run.predecessorRunId } } : {}),
     ...(hints.length ? { hints: { unverified: true, items: hints.slice(0, 8).map(h => ({ id: h.id, content: h.content })), hasMore: hints.length > 8,
       ...(hints.length > 8 ? { read: rewriteToolNames('read_graph({kinds:["hint"]})') } : {}) } } : {}) }
@@ -380,12 +477,38 @@ export function plannerContext(store: Store, run: Run, maxSteps: number | null, 
       ...(uncoveredCold.length?{uncoveredStepIds:uncoveredCold.slice(0,100).map(s=>s.id),sampleDescriptions:uncoveredCold.slice(0,12).map(s=>`${s.id}[${s.status}]: ${clip(s.description,100)}`)}:{}),
       expandHint:'按需查折叠 Step/Fact：fgs_query({action:"overview",id:"<stepId>"})',
     }:undefined
-    return{goals:page('goal',20),steps:{items:[...liveSteps,...hotSettled].map(compact),total:scoped.nodeCount(run.projectId,'step'),hotCount:liveSteps.length+hotSettled.length,collapsedCount},facts:page('fact',16),...(isStandard?{findings:page('finding',24)}:{}),hints:page('hint',12),...(coldDigest?{coldDigest}:{})}
+    const factsPage = () => {
+      const limit = 16
+      const total = scoped.nodeCount(run.projectId, 'fact', true)
+      const recent = scoped.nodes<Fact>(run.projectId, ['fact'], { limit: 40, context: true, order: 'newest' })
+      const positives = recent.filter(f => !isNegativeFactTitle(f.title))
+      const negatives = recent.filter(f => isNegativeFactTitle(f.title))
+      const posTake = Math.min(positives.length, negatives.length ? Math.max(12, limit - negatives.length) : limit)
+      const negTake = Math.min(negatives.length, limit - posTake)
+      const items = [...positives.slice(0, posTake), ...negatives.slice(0, negTake)].map(compact)
+      return {
+        items,
+        total,
+        ...(negatives.length ? { negativeFactCount: negatives.length } : {}),
+        ...(total > items.length ? { offset: 0, limit, order: 'newest' as const, nextOffset: limit } : { nextOffset: null }),
+      }
+    }
+    return{goals:page('goal',20),steps:{items:[...liveSteps,...hotSettled].map(compact),total:scoped.nodeCount(run.projectId,'step'),hotCount:liveSteps.length+hotSettled.length,collapsedCount},facts:factsPage(),...(isStandard?{findings:page('finding',24)}:{}),hints:page('hint',12),...(coldDigest?{coldDigest}:{})}
   }
+  const targets = currentTargets(store,run.projectId,graph.taskKey)
+  const creds = store.listCredentials(run.projectId, { graphId: graph.id, taskKey: graph.taskKey ?? undefined })
+  const chainCard = store.getAttackChain(run.projectId, graph.id)
+  const attackChainText = (chainCard && (chainCard.hops.length || chainCard.footholds.length || chainCard.notes))
+    ? formatAttackChainCard(chainCard, creds, { progress: progress ? `${progress.correct_flag_count??'?'}/${progress.flag_count??'?'}` : undefined, restarted: !!targets.oldTargets?.length, includeCredentials: false })
+    : ''
+  const recentBackgroundHits = run.workspaceRoot ? harvestWorkspaceHits(run.workspaceRoot, { includeSelf: false, includeSiblings: true }) : []
   // Keep static task identity/scope/goal/routing ahead of volatile per-round state (platformProgress, capacity, todos, plannerRound).
   return { projectId:run.projectId, graphId:graph.id,
     ...(!incremental ? { ...benchmarkContext(store,run.projectId), scope:{id:graph.originId,description:scoped.node<Fact>(run.projectId,graph.originId,'fact').description}, goal:{id:goal.id,description:goal.description,status:goal.status}, ...(isStandard?{}:{mission:planner.description}) } : {}),
-    ...currentTargets(store,run.projectId,graph.taskKey),
+    ...targets,
+    ...(attackChainText ? { attackChain: attackChainText } : {}),
+    ...(creds.length ? { credentials: formatCredentialsList(creds, 20) } : {}),
+    ...(recentBackgroundHits.length ? { recentBackgroundHits } : {}),
     ...(progress ? { platformProgress:`${progress.correct_flag_count??'?'}/${progress.flag_count??'?'} (platform, not local submissions)` } : {}),
     planningCapacity:scoped.planningCapacity(run.projectId,maxSteps),
     planningTodos:incremental?todos.filter(t=>t.status!=='completed'):todos,
