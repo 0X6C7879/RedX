@@ -8,7 +8,7 @@ import { projectFgs, liveSteps } from './fgs.ts'
 import { HttpError } from './types.ts'
 import { graphContent, nodeContent } from './graph-content.ts'
 import { formatCredentialsFileContent, parseBulkCredentialsText, resolveCredentialScope } from './reusable-state.ts'
-import type { AttackFoothold, AttackHop, CredentialKind } from './reusable-state.ts'
+import type { CredentialKind } from './reusable-state.ts'
 
 const text = Type.String({ minLength: 1, pattern: '\\S' })
 
@@ -18,7 +18,7 @@ export function graphRoutes(router: Router, store: Store, planningTodos?: (proje
     const id=c.params.project, graphId=c.url.searchParams.get('graphId')
     if(graphId)return store.forGraph(id,graphId)
     if(store.project(id).mode==='standard')return store.forGraph(id,store.projectGraphs(id)[0].id)
-    if(/\/(?:graph|nodes|facts|goals|steps|findings|observations|intents|evidence|attack-chain)(?:\/|$)/.test(c.url.pathname))throw new HttpError(422,'Select graphId in a Benchmark Project')
+    if(/\/(?:graph|nodes|facts|goals|steps|findings|observations|intents|evidence)(?:\/|$)/.test(c.url.pathname))throw new HttpError(422,'Select graphId in a Benchmark Project')
     return store.forProject(id)
   }
   const p = (c: RequestContext) => c.params.project
@@ -55,7 +55,6 @@ export function graphRoutes(router: Router, store: Store, planningTodos?: (proje
       edges: rawSurface.edges.map(({ src, dst, rel }) => ({ src, dst, rel })),
     }
     const graphId = scoped.graphScope ?? graph.graph?.id, taskKey = graph.graph?.taskKey ?? undefined
-    const attackChain = graphId ? scoped.getAttackChain(p(c), graphId) : null
     const taskCredentials = graphId ? scoped.listCredentials(p(c), { graphId, taskKey, scope: 'task' }) : []
     const availableCredentials = scoped.listCredentials(p(c), { graphId, taskKey })
     // The live layer is a canvas-only virtual overlay; exports and tools keep the pure projection.
@@ -67,7 +66,6 @@ export function graphRoutes(router: Router, store: Store, planningTodos?: (proje
       edges: fgsEdges,
       fgs: { nodes: fgsNodes, edges: fgsEdges },
       surface,
-      attackChain,
       credentials: taskCredentials,
       globalCredentialCount: availableCredentials.length,
       credentialScope: resolveCredentialScope(store.project(p(c)).mode),
@@ -114,34 +112,6 @@ export function graphRoutes(router: Router, store: Store, planningTodos?: (proje
     send(c.res, store.upsertGlobalCredentials(items, { projectId: input.projectId, graphId: input.graphId, taskKey: input.taskKey }), 201)
   })
   router.add('DELETE', '/v2/credentials/:id', c => store.deleteCredential(c.params.id))
-  const attackChainSchema = Type.Object({
-    hops: Type.Optional(Type.Array(Type.Object({
-      hop: Type.Integer({ minimum: 1, maximum: 32 }),
-      target: Type.String({ minLength: 1 }),
-      method: Type.String({ minLength: 1 }),
-      access: Type.String({ minLength: 1 }),
-      repro: Type.Optional(Type.String()),
-      outcome: Type.Optional(Type.String()),
-    }, { additionalProperties: false }))),
-    footholds: Type.Optional(Type.Array(Type.Object({
-      name: Type.String({ minLength: 1 }),
-      kind: Type.Union([Type.Literal('webshell'), Type.Literal('shell'), Type.Literal('tunnel'), Type.Literal('session'), Type.Literal('script')]),
-      access: Type.String({ minLength: 1 }),
-      repro: Type.Optional(Type.String()),
-      persistent: Type.Optional(Type.Boolean()),
-    }, { additionalProperties: false }))),
-    notes: Type.Optional(Type.String()),
-    replace: Type.Optional(Type.Boolean()),
-  }, { additionalProperties: false })
-  router.add('PUT', '/v2/projects/:project/attack-chain', async c => {
-    const scoped = view(c)
-    const input = await body(c.req, attackChainSchema)
-    return scoped.upsertAttackChain(p(c), {
-      hops: input.hops as AttackHop[] | undefined,
-      footholds: input.footholds as AttackFoothold[] | undefined,
-      notes: input.notes,
-    }, { graphId: scoped.graphScope, replace: input.replace ?? true })
-  })
   router.add('GET', '/v2/projects/:project/nodes/:node', c => {
     const detail = c.url.searchParams.get('detail') ?? 'summary'
     if (detail !== 'summary' && detail !== 'doc') throw new HttpError(422, 'detail must be summary or doc')

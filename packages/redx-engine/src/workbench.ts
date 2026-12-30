@@ -100,10 +100,9 @@ export function workbenchRoutes(router:Router,store:Store,legion:LegionStore) {
     const rawGraphEvents=view.events(id,queryNumber(c.url,'eventAfter',0),100)
     const graphEvents=rawGraphEvents.filter(e=>!run||e.nodeId===run.stepId)
     const planner=graph?store.projectGraph(id,graph).planner??store.forGraph(id,graph).nodes<Step>(id,['step']).map(s=>taskTodoPlanner(s,store)).find(Boolean):undefined
-    const attackChain=graph?store.getAttackChain(id,graph):null
     const taskCredentials=graph?store.listCredentials(id,{graphId:graph,scope:'task'}):[]
     const globalCredentialCount=graph?store.listCredentials(id,{graphId:graph}).length:0
-    return {usage:tokenUsage(store,id,graph??undefined,runId??undefined),taskPlanner:planner?{stepId:planner.id,role:planner.role,status:planner.status}:null,todos:graph?legion.planningTodos(id).list(graph):[],attackChain,taskCredentials,globalCredentialCount,eventCursor:rawGraphEvents.at(-1)?.id??queryNumber(c.url,'eventAfter',0),events:events.sort((a,b)=>Number(a.id)-Number(b.id)),messages,graphEvents,
+    return {usage:tokenUsage(store,id,graph??undefined,runId??undefined),taskPlanner:planner?{stepId:planner.id,role:planner.role,status:planner.status}:null,todos:graph?legion.planningTodos(id).list(graph):[],taskCredentials,globalCredentialCount,eventCursor:rawGraphEvents.at(-1)?.id??queryNumber(c.url,'eventAfter',0),events:events.sort((a,b)=>Number(a.id)-Number(b.id)),messages,graphEvents,
       cursor:rows.length?Math.max(...rows.map(r=>Number(r.id))):before?0:cursor,before:rows.length?Math.min(...rows.map(r=>Number(r.id))):null,hasMore:rows.length===limit}
   })
 }

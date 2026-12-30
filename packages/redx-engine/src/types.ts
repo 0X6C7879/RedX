@@ -14,6 +14,8 @@ export interface Project {
   hintSeq?: number; acknowledgedHintSeq?: number
   criticalSeq?: number; acknowledgedCriticalSeq?: number
   benchmarkHosts?: Record<string,string[]>
+  /** Last Fact recorded before each task's current instance; Facts up to it describe an earlier environment. */
+  benchmarkResetFacts?: Record<string,string>
   initialPlanningPending: boolean; planningRetryPending: boolean
   failureCount?: number; failureSignature?: string | null; circuitOpen?: boolean; contextRevision?: number
   /** Accumulated time spent 'active'; the open segment is added at read time. */

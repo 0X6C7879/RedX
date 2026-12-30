@@ -635,7 +635,7 @@ setup_macos() {
   if [[ "${REDX_SKIP_OPTIONAL_TOOLS:-0}" != "1" ]]; then
     local optional_formulae=(
       python@3.12
-      ffuf gdb radare2 binutils binwalk exiftool sleuthkit ffmpeg wireshark steghide testdisk
+      ffuf hydra fcrackzip proxychains-ng chisel gdb radare2 binutils binwalk exiftool sleuthkit ffmpeg wireshark steghide testdisk
       john-jumbo nmap hashcat imagemagick apktool upx qemu qrencode sshpass rlwrap
       nikto dirsearch yq yara p7zip foremost pcapfix zbar sox tesseract
     )

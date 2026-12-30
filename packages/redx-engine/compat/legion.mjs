@@ -217,6 +217,10 @@ export async function recoverLegion(ctx,engine,resumeStopped=false,projectId,inc
     catch(error){legion.saveCampaign({...campaign,status:'stopped',error:String(error)});unresolved.push({actor:campaign.sessionId,reason:String(error)})}
   }
   }
+  const restartUnknownErrors = new Set([
+    'Process stopped with an unconfirmed tool result; do not replay automatically',
+    'Activity stopped with an unconfirmed tool result; verify before retrying',
+  ])
   for(const run of store.runsByStatus('unknown').filter(r=>!projectId||r.projectId===projectId)) {
     if(store.project(run.projectId).status!=='active')continue
     // Solved or parked/cancelled Benchmark tasks never replay cancelled tools; once the native session is confirmed stopped, settle unknown so container close can proceed.
@@ -225,6 +229,16 @@ export async function recoverLegion(ctx,engine,resumeStopped=false,projectId,inc
       if(taskKey&&(pendingFinishes(store,run.projectId).includes(taskKey)||pendingReleases(store,run.projectId).includes(taskKey))){
         try{await proveStopped(run.id);store.resolveUnknown(run.id,'Confirmed native session stopped during task finish/release');recovered.push(run.id)}
         catch(error){unresolved.push({actor:run.id,reason:String(error)})}
+        continue
+      }
+      // Benchmark execute runs interrupted mid-tool by an engine crash/restart settle once native write ownership proves the old session stopped.
+      if(run.activity==='execute'&&run.pendingTools.length&&restartUnknownErrors.has(run.error??'')){
+        try{
+          await proveStopped(run.id)
+          store.resolveUnknown(run.id,'Confirmed native session stopped after engine restart')
+          legion.requeueInterruptedSolo(run.id)
+          recovered.push(run.id)
+        }catch(error){unresolved.push({actor:run.id,reason:String(error)})}
         continue
       }
     }

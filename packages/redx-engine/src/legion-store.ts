@@ -622,14 +622,14 @@ export class LegionStore {
       if(planner){planner.status='pending';this.store.savePlanner(planner);this.store.forGraph(projectId,graph!.id).event(projectId,'hint.added',null,{reason})}
       const cancelReason=completed?'platform_completed':'park_replaced'
       for (const step of steps) {
-        // The Park interrupted this execution: continue its native Session instead of starting over.
-        const run=completed?undefined:this.store.latestRun(projectId,step.id), interrupted=run?.status==='cancelled'&&run.cancelReason==='parked'&&!!(run.checkpoint as {sessionId?:string}|null)?.sessionId
-        // Without a Session to continue, a restarted container leaves only dead IP:Port descriptions; let General re-dispatch cleanly.
-        const cancel=completed||!interrupted&&!!planner&&restartScheduled
+        // When a Planner's container restarts, cancel stale parked Steps so Planner re-dispatches cleanly from FGS.
+        // Without a Planner (solo Soldier), continue an interrupted native Session or return the Step to pending.
+        const cancel=completed||!!planner&&restartScheduled
+        const run=cancel||planner?undefined:this.store.latestRun(projectId,step.id)
+        const interrupted=!planner&&run?.status==='cancelled'&&run.cancelReason==='parked'&&!!(run.checkpoint as {sessionId?:string}|null)?.sessionId
         if(interrupted){run.status='paused';run.endedAt=null;delete run.cancelReason;this.store.saveRun(run);step.endedAt=null}
         step.status = cancel?'cancelled':interrupted?'paused':'pending'; delete step.parkReason; delete step.resumeCondition
         this.store.saveNode(step,cancel?cancelReason:null); this.store.event(projectId, cancel?'step.cancelled':'step.reactivated', step, { reason })
-        if(interrupted&&instanceApi)this.message(projectId,'commander',run.id,'MESSAGE','本题从搁置恢复，沿用原会话进度继续。靶机容器可能已重建：严格以 currentTargets 为准，oldTargets 与 excludedTargets 严禁访问（可能已分配他题）；先按攻击链交接卡核对并重建失效的 shell/隧道/落地文件（注意内网 .2/.3/.4 角色可能漂移），已确证结论与已交 Flag 不重做。')
       }
       return steps
     })
@@ -671,6 +671,18 @@ export class LegionStore {
       step.status = 'parked'; step.handoff = requiredText(summary, 'summary'); step.predecessorRunId = run.id; step.handoffPending = true
       this.store.saveNode(step); this.store.event(run.projectId, 'step.handoff_requested', step, { runId })
       return step
+    })
+  }
+  /** After an engine restart a solo Soldier has no Planner to re-dispatch it, so its Step returns to pending. */
+  requeueInterruptedSolo(runId: string) {
+    this.store.transaction(() => {
+      const run = this.store.run(runId)
+      if (!run.graphId || !run.stepId || this.store.projectGraph(run.projectId, run.graphId).planner) return
+      const step = this.store.node<Step>(run.projectId, run.stepId, 'step')
+      if (step.status !== 'cancelled') return
+      step.status = 'parked'; step.predecessorRunId = run.id; step.handoffPending = true
+      step.handoff ||= `Previous run ${run.id} interrupted by engine restart; continuing in fresh session.`
+      this.store.saveNode(step); this.completeHandoff(run.projectId, step.id)
     })
   }
   completeHandoff(projectId: string, stepId: string) {

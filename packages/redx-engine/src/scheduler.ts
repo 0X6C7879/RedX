@@ -242,27 +242,39 @@ export class Scheduler {
       catch (reason) { status = 'failed'; error = reason instanceof Error ? reason.message : String(reason) }
       finally {
         try {
+          const project = this.store.project(run.projectId)
           if (abort.signal.aborted) {
-            const project = this.store.project(run.projectId)
             status = (this.closed || project.status === 'stopped') && ['execute','plan'].includes(run.activity) ? 'paused' : 'cancelled'
             error = null
           }
-          if (this.store.run(run.id).pendingTools.length) { status = 'unknown'; error = 'Activity stopped with an unconfirmed tool result; verify before retrying' }
-          const finished = this.store.finishRun(run.id, status, error, abort.signal.aborted ? String(abort.signal.reason) : null)
+          const currentRun = this.store.run(run.id)
+          const benchmarkRestartPending = this.closed && project.mode === 'benchmark' && run.activity === 'execute' && currentRun.pendingTools.length > 0
+          if (currentRun.pendingTools.length) {
+            if (benchmarkRestartPending) {
+              currentRun.pendingTools = []
+              this.store.saveRun(currentRun)
+              status = 'cancelled'
+              error = null
+            } else {
+              status = 'unknown'
+              error = 'Activity stopped with an unconfirmed tool result; verify before retrying'
+            }
+          }
+          const finished = this.store.finishRun(run.id, status, error, benchmarkRestartPending ? 'engine_restart' : abort.signal.aborted ? String(abort.signal.reason) : null)
+          if (benchmarkRestartPending && finished.status === 'cancelled' && project.status === 'active') this.legion.requeueInterruptedSolo(run.id)
           if (finished.provider && finished.model) {
             const routeKey = `${finished.provider}\0${finished.model}`
             if (finished.status === 'succeeded') {
               this.unhealthyRoutes.delete(routeKey)
-              const project = this.store.project(run.projectId)
               if (project.mode === 'benchmark') {
                 const role = executionRole(project.mode, this.store.assignment(run)?.role)
                 this.legion.resolveNotice(run.projectId, 'route-exhausted:' + role)
               }
             } else if (finished.status === 'failed' && ROUTE_HEALTH_FAILURES.includes(finished.failureCode ?? '')) this.unhealthyRoutes.set(routeKey, Date.now() + 60_000)
           }
-          if (finished.status === 'unknown' && this.store.project(run.projectId).mode === 'benchmark') {
+          if (finished.status === 'unknown' && project.mode === 'benchmark') {
             const taskKey = run.graphId ? this.store.projectGraph(run.projectId, run.graphId).taskKey : null
-            this.legion.notify(run.projectId, 'unknown-run:' + finished.id, rewriteToolNames(`题目 ${taskKey ?? run.graphId ?? run.projectId} 的执行 ${finished.id} 处于 unknown 状态（${finished.error ?? '存在未结清工具调用'}），占用并发槽位；用 legion_park 搁置本题即可结清并释放槽位。`))
+            this.legion.notify(run.projectId, 'unknown-run:' + finished.id, rewriteToolNames(`题目 ${taskKey ?? run.graphId ?? run.projectId} 的执行 ${finished.id} 处于 unknown 状态（${finished.error ?? '存在未结清工具调用'}），占用并发槽位；legion_park 无法结清 unknown，请通过 POST /v2/projects/${run.projectId}/runs/${finished.id}/resolve 结清以释放槽位。`))
           }
           const step = this.store.assignment(run) as Step
           if(run.activity==='plan'){

@@ -14,8 +14,8 @@ import { watch, realpathSync } from 'node:fs'
 import { createEngine } from '../src/index.ts'
 import { createPlanGuard } from '../src/plan-guard.ts'
 import { taskTodoOwner } from '../src/legion-todos.ts'
-import { efficiencyToolAvailable, graphTools, activityPrompt, activityLimits, graphUpdate, livePlan, currentTargets, launchContext, reportContext, runMock, LIVE_PLAN_CONTEXT_ORDER } from '../src/runner.ts'
-import { formatAttackChainCard, formatCredentialsFileContent, harvestWorkspaceHits, writeCredentialsFile } from '../src/reusable-state.ts'
+import { efficiencyToolAvailable, environmentResetNotice, graphTools, activityPrompt, activityLimits, graphUpdate, livePlan, currentTargets, launchContext, reportContext, runMock, LIVE_PLAN_CONTEXT_ORDER } from '../src/runner.ts'
+import { formatCredentialsFileContent, harvestWorkspaceHits, writeCredentialsFile } from '../src/reusable-state.ts'
 import { BENCHMARK_HIDDEN_PLUGINS, verbTools, verbToolAvailable, resourceTools, projectRemotePrerequisites, remoteToolPrereqSatisfied } from '../src/capability-verbs.ts'
 import { PluginManager, registerPluginRoutes } from '../../redx-dsh/lib/plugins.js'
 import { load, repoRoot } from '../../redx-dsh/lib/loader.js'
@@ -293,10 +293,10 @@ export async function apply(ctx, options) {
     if (resume && !await ctx.get('sessionPersistence').stat(SessionId(run.id))) throw new Error('Execute checkpoint session is missing; refusing a new session')
     const { sessionDir } = await load('vendor/deepseek-harness/packages/spill/spill-local/lib/index.js')
     const spillDirectory = sessionDir(path.join(runtime.sessionRoot, 'spill'), run.id)
-    const ownSpillRead = executionEvidenceReadGuard(spillDirectory, cwd)
     const agentsBase = path.resolve(config.workspaceRoot, run.projectId, 'agents')
-    const taskAgentsDir = planning && run.workspaceRoot && path.dirname(path.dirname(path.resolve(cwd))) === agentsBase ? path.dirname(path.resolve(cwd)) : undefined
-    const planningRead = taskAgentsDir ? executionEvidenceReadGuard(spillDirectory, cwd, taskAgentsDir) : ownSpillRead
+    const taskAgentsDir = run.workspaceRoot && path.dirname(path.dirname(path.resolve(cwd))) === agentsBase ? path.dirname(path.resolve(cwd)) : undefined
+    const ownSpillRead = executionEvidenceReadGuard(spillDirectory, cwd, taskAgentsDir)
+    const planningRead = ownSpillRead
     const setup = async (scoped, agent) => {
       if (resume && agent?.model && (agent.model.current()?.provider !== route || agent.model.current()?.model !== worker.model)) {
         agent.model.select({ provider: route, model: worker.model, ...(effort ? { reasoningEffort: effort } : {}) })
@@ -305,9 +305,11 @@ export async function apply(ctx, options) {
       const c2ListenerReady = () => mode !== 'benchmark' && projectRemotePrerequisites(runVerbRuntime, run.projectId).hasC2Listener
       let lastHasC2Listener = !reporting && !planning ? c2ListenerReady() : false
       if (!reporting && !planning) {
-        const creds = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: step?.taskKey }) : []
-        let lastCredsContent = formatCredentialsFileContent(creds)
-        let lastCredsFile = lastCredsContent ? writeCredentialsFile(cwd, creds) : null
+        const resolvedTaskKey = step?.taskKey ?? (run.graphId ? store.projectGraph(run.projectId, run.graphId).taskKey ?? run.graphId : undefined)
+        const credScope = { projectId: run.projectId, taskKey: resolvedTaskKey }
+        const creds = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: resolvedTaskKey }) : []
+        let lastCredsContent = formatCredentialsFileContent(creds, credScope)
+        let lastCredsFile = lastCredsContent ? writeCredentialsFile(cwd, creds, credScope) : null
         // Skills mount DSH-natively from the project root skills catalog; the
         // agent discovers and loads them through the skill tool on demand.
         scoped = await mountExecutionTools(scoped, { task, cwd, sessionRoot: runtime.sessionRoot, skillsDir: runtime.skillsDir, toolsDir: path.join(repoRoot, 'tools'), available: pluginAvailable,
@@ -318,10 +320,10 @@ export async function apply(ctx, options) {
             name: 'redx-creds-file',
             variables: { DSH_CREDS_FILE: { description: 'Path to materialized plaintext credentials file (.redx-creds.txt) for this task' } },
             resolve: () => {
-              const latest = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: step?.taskKey }) : []
-              const content = formatCredentialsFileContent(latest)
+              const latest = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: resolvedTaskKey }) : []
+              const content = formatCredentialsFileContent(latest, credScope)
               if (content !== lastCredsContent) {
-                lastCredsFile = content ? writeCredentialsFile(cwd, latest) : null
+                lastCredsFile = content ? writeCredentialsFile(cwd, latest, credScope) : null
                 lastCredsContent = content
               }
               return lastCredsFile ? { DSH_CREDS_FILE: lastCredsFile } : {}
@@ -473,8 +475,8 @@ export async function apply(ctx, options) {
       if (reporting) prompt(JSON.stringify({ ...(resume ? { continue: true } : {}), ...reportContext(store, run, step.reportFindingId??step.sourceIds[0]) }))
       else if (resume) {
         const targets = currentTargets(store,run.projectId,step?.taskKey)
-        const resumeChain = !planning && run.graphId && targets.oldTargets?.length ? formatAttackChainCard(store.getAttackChain(run.projectId, run.graphId), store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: step?.taskKey }), { restarted: true }) : ''
-        prompt(JSON.stringify({continue:true,...(planning ? launchContext(store,run.id,context.currentMaxSteps?context.currentMaxSteps():config.maxSteps,true) : { ...targets, ...(resumeChain ? { attackChain: resumeChain } : {}) })}))
+        const envReset = planning ? undefined : environmentResetNotice(store, run, step?.taskKey, step && taskTodoOwner(step, store) ? 'solo' : 'step')
+        prompt(JSON.stringify({continue:true,...(planning ? launchContext(store,run.id,context.currentMaxSteps?context.currentMaxSteps():config.maxSteps,true) : { ...targets, ...(envReset ? { environmentReset: envReset } : {}) })}))
       }
       else prompt(JSON.stringify(launchContext(store, run.id,
         context.currentMaxSteps ? context.currentMaxSteps() : config.maxSteps)))

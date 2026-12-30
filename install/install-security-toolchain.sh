@@ -108,7 +108,7 @@ set_system_packages() {
         gdb radare2 binutils binwalk foremost libimage-exiftool-perl tshark sleuthkit
         ffmpeg steghide testdisk john pcapfix nmap whois bind9-dnsutils hashcat strace ltrace
         imagemagick apktool upx-ucl qemu-system-x86 qrencode bsdextrautils iputils-ping
-        netcat-openbsd sshpass rlwrap nikto dirsearch yq adb yara p7zip-full
+        netcat-openbsd sshpass hydra fcrackzip proxychains4 rlwrap nikto dirsearch yq adb yara p7zip-full
         file xxd zbar-tools sox qsstv tesseract-ocr
         clang llvm lld autoconf automake libtool socat iproute2 libxml2-utils xmlstarlet
         zstd tree procps psmisc time patchelf libcap2-bin valgrind
@@ -126,7 +126,7 @@ set_system_packages() {
         gdb radare2 binutils binwalk foremost perl-Image-ExifTool wireshark-cli sleuthkit
         ffmpeg-free steghide testdisk john pcapfix nmap whois bind-utils hashcat strace ltrace
         ImageMagick apktool upx qemu-system-x86-core qrencode util-linux iputils nmap-ncat
-        sshpass rlwrap nikto dirsearch yq android-tools yara p7zip
+        sshpass hydra fcrackzip proxychains-ng rlwrap nikto dirsearch yq android-tools yara p7zip
         file vim-common zbar sox qsstv tesseract
       )
       ;;
@@ -138,7 +138,7 @@ set_system_packages() {
         gdb radare2 binutils binwalk foremost perl-image-exiftool wireshark-cli sleuthkit
         ffmpeg steghide testdisk john pcapfix nmap whois bind hashcat strace ltrace
         imagemagick apktool upx qemu-system-x86 qrencode util-linux iputils openbsd-netcat
-        sshpass rlwrap nikto dirsearch yq android-tools yara p7zip
+        sshpass hydra fcrackzip proxychains-ng rlwrap nikto dirsearch yq android-tools yara p7zip
         file xxd zbar sox qsstv tesseract
       )
       ;;
@@ -151,7 +151,7 @@ set_system_packages() {
         gdb radare2 binutils binwalk foremost perl-Image-ExifTool wireshark sleuthkit
         ffmpeg steghide testdisk john pcapfix nmap whois bind-utils hashcat strace ltrace
         ImageMagick apktool upx qemu-x86 qrencode util-linux iputils netcat-openbsd
-        sshpass rlwrap nikto dirsearch yq android-tools yara 7zip
+        sshpass hydra fcrackzip proxychains-ng rlwrap nikto dirsearch yq android-tools yara 7zip
         file vim-data zbar sox qsstv tesseract-ocr
       )
       ;;
@@ -164,7 +164,7 @@ set_system_packages() {
         gdb radare2 binutils binwalk foremost exiftool wireshark-cli sleuthkit
         ffmpeg steghide testdisk john pcapfix nmap whois bind-tools hashcat strace
         imagemagick apktool upx qemu-system-x86_64 qrencode util-linux iputils
-        netcat-openbsd sshpass rlwrap nikto py3-yq android-tools yara p7zip
+        netcat-openbsd sshpass hydra fcrackzip proxychains-ng rlwrap nikto py3-yq android-tools yara p7zip
         file xxd zbar sox tesseract-ocr
       )
       ;;
@@ -174,7 +174,7 @@ set_system_packages() {
         python@3.12 libffi openssl@3 gmp mpfr libmpc zlib libomp
         openjdk@21 ruby go node jq ripgrep ghidra nuclei
         gdb radare2 binutils binwalk exiftool wireshark sleuthkit ffmpeg testdisk
-        john-jumbo nmap whois bind hashcat imagemagick apktool upx qemu qrencode
+        john-jumbo hydra fcrackzip ffuf proxychains-ng chisel nmap whois bind hashcat imagemagick apktool upx qemu qrencode
         sshpass rlwrap nikto dirsearch yq yara p7zip foremost pcapfix
         zbar sox tesseract
       )
@@ -657,7 +657,7 @@ verify() {
   local found=() missing=()
   local checks=(
     python3 r2 objdump binwalk exiftool tshark fls ffmpeg foremost
-    testdisk john nmap whois hashcat convert curl jq apktool upx
+    testdisk john hydra fcrackzip nmap whois hashcat convert curl jq apktool upx
     qemu-system-x86_64 qrencode ffuf nuclei RsaCtfTool qltool zsteg gem go
     zbarimg sox tesseract file nm strings rg sqlite3 jadx wasm-objdump wasm2wat
   )

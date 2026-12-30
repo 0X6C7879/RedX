@@ -753,9 +753,9 @@ test('reactivate schedules a fresh container start so a resumed Worker needs no 
   assert.ok((f.store.project(f.p.id).benchmarkHosts?.['A']?.length ?? 0) > 0, 'authorized target restored without a manual start')
 })
 
-test('a reactivated task continues the Run its Park interrupted, on a restarted container', async t => {
+test('a reactivated General task cancels parked Steps so General re-dispatches from FGS; solo Soldier continues its interrupted Run', async t => {
   const f = fixture(t)
-  f.platform({ tasks: { A: { flags: ['a', 'a2'], got: [], instance: 'running' }, B: { flags: ['b'], got: [] } } })
+  f.platform({ tasks: { A: { flags: ['a', 'a2'], got: [], instance: 'running' }, B: { flags: ['b'], got: [], instance: 'running' } } })
   await registerBenchmarkPlatform(f.store, f.config, f.p.id, { script: 'platform.py', instances: true })
   const graph = f.graph('A'), add = (description: string) => f.store.forGraph(f.p.id, graph.id).addStep(f.p.id, { role: 'soldier', taskKey: 'A', description, sourceIds: [graph.originId], goalId: graph.goalId })
   f.legion.spawn(f.p.id, { role: 'general', taskKey: 'A', description: 'plan', graphId: graph.id, sourceIds: [graph.originId], goalId: graph.goalId })
@@ -771,12 +771,26 @@ test('a reactivated task continues the Run its Park interrupted, on a restarted 
 
   f.legion.reactivate(f.p.id, 'A', 'resume')
   await startReactivatedInstance(f.store, f.config, f.p.id, 'A')
-  assert.equal(f.store.node<Step>(f.p.id, unstarted.id, 'step').status, 'cancelled', 'a Step without a Session is left to the General')
-  const resumed = f.run(f.store.node<Step>(f.p.id, step.id, 'step'))
-  assert.equal(resumed.id, run.id)
-  assert.deepEqual(resumed.checkpoint, { sessionId: run.id })
+  assert.equal(f.graph('A').planner?.status, 'pending', 'General wakes up to replan from FGS')
+  assert.equal(f.store.node<Step>(f.p.id, step.id, 'step').status, 'cancelled', 'interrupted Step under General is cancelled instead of reviving stale Soldier session')
+  assert.equal(f.store.node<Step>(f.p.id, unstarted.id, 'step').status, 'cancelled', 'unstarted Step under General is cancelled')
+  assert.equal(f.store.run(run.id).status, 'cancelled')
+  assert.equal(f.legion.messages(f.p.id, run.id).length, 0, 'no commander resume message sent to cancelled Soldier run')
+
+  // Solo Soldier (no General) still continues its interrupted Session on reactivation.
+  const gb = f.graph('B')
+  const soloStep = f.store.forGraph(f.p.id, gb.id).addStep(f.p.id, { role: 'soldier', taskKey: 'B', description: 'solo', sourceIds: [gb.originId], goalId: gb.goalId })
+  const soloRun = f.run(soloStep)
+  f.store.checkpoint(soloRun.id, { sessionId: soloRun.id })
+  f.legion.park(f.p.id, 'B', 'stalled', 'later', ['no_unstarted_tasks'])
+  f.store.finishRun(soloRun.id, 'cancelled', null, 'Project or Step stopped')
+  await releaseParkedInstance(f.store, f.config, f.p.id, 'B')
+  f.legion.reactivate(f.p.id, 'B', 'resume')
+  await startReactivatedInstance(f.store, f.config, f.p.id, 'B')
+  const resumed = f.run(f.store.node<Step>(f.p.id, soloStep.id, 'step'))
+  assert.equal(resumed.id, soloRun.id)
+  assert.deepEqual(resumed.checkpoint, { sessionId: soloRun.id })
   assert.equal(resumed.endedAt, null)
-  assert.match(f.legion.messages(f.p.id, run.id)[0].content, /currentTargets/)
 })
 
 test('automatic resume waits until the parked container has closed', async t => {

@@ -187,7 +187,7 @@
     <p class="console-error" role="alert" x-show="commanderError()" x-text="'调度已停止：'+commanderError()"></p>
     <div x-show="legionPanel==='commander'" class="wb-layout">
       <aside class="wb-sessions" aria-label="Project 会话列表"><button class="wb-session wb-pinned" x-show="workbench?.project.mode==='standard'" :aria-current="conversationId==='chief'?'page':null" @click="selectConversation('chief')"><b>参谋长</b><small>项目主会话</small></button><button class="wb-session wb-pinned" :aria-current="conversationId==='commander'?'page':null" @click="selectConversation('commander')"><b x-text="workbench?.project.mode==='standard'?'Planner':'Commander'"></b><small x-text="workbench?.project.mode==='standard'?'只读 · FGS 与调度':'项目主会话'"></small></button><h2>Workers</h2><details class="wb-pending-group" x-show="workbench?.project.mode==='standard'&&workbench?.pendingAgents?.length"><summary x-text="'待领取 Step · '+(workbench?.pendingAgents?.length||0)"></summary><template x-for="agent in workbench?.pendingAgents||[]" :key="agent.stepId"><div class="wb-pending-agent"><b x-text="agent.title"></b><small x-text="agent.waitingReason"></small><p x-text="agent.mission"></p></div></template></details><input class="wb-search" x-model="conversationQuery" placeholder="搜索会话" aria-label="搜索 Worker 会话"><template x-for="c in workbenchConversations()" :key="c.id"><button class="wb-session" :aria-current="conversationId===c.id?'page':null" @click="selectConversation(c.id)"><span class="wb-session-title"><b x-text="c.title"></b><i x-show="c.running" class="wb-running" aria-label="执行中"></i></span><small class="wb-session-meta"><span x-show="sessionTaskTime(c)" x-text="'用时 '+sessionTaskTime(c)?.run"></span><span x-text="new Date(c.updatedAt).toLocaleTimeString()"></span></small><small class="wb-queue-status" x-show="pendingForConversation(c.graphId).length" x-text="pendingForConversation(c.graphId).map(a=>a.title+' · '+a.waitingReason).join('；')"></small></button></template><p class="wb-empty" x-show="!workbenchConversations().length">暂无 Worker 会话</p><button class="wb-history" x-show="workbench?.project.mode==='standard'&&workerHistoryCursor()!=null" :disabled="workerHistoryLoading" @click="loadWorkerHistory()">更早 Worker</button></aside>
-      <section class="wb-conversation" aria-label="会话消息流"><label class="wb-history-selector" x-show="conversationId==='commander'&&commanderSessions().length>1">会话历史<select aria-label="项目协调者历史会话" x-model="commanderLogSession" @change="selectCommanderHistory()"><option value="">当前会话</option><template x-for="(id,index) in commanderSessions()" :key="id"><option :value="id" x-text="'Session '+(index+1)+(id===legion?.campaign?.sessionId?' · 当前':' · 接力历史')"></option></template></select></label><header class="wb-conversation-heading"><div><h2 x-text="conversationTitle()"></h2><small x-show="conversationBenchmarkMetadata()" x-text="benchmarkMetadataText(conversationBenchmarkMetadata())+' · '+benchmarkPlatformStatus(conversationBenchmarkMetadata())"></small><span class="wb-task-state wb-task-chip" x-show="conversationTaskState()&&!conversationTaskState().reason&&!conversationTaskState().resume" x-text="conversationTaskState()?.label"></span><details class="wb-task-state" x-show="conversationTaskState()?.reason||conversationTaskState()?.resume"><summary x-text="conversationTaskState()?.label"></summary><p x-text="conversationTaskState()?.reason||''"></p><p x-show="conversationTaskState()?.resume" x-text="'恢复条件：'+conversationTaskState()?.resume"></p></details></div><div class="wb-token-summary" :aria-label="conversationId==='chief'?'项目协调者 Main 累计 Token':'当前会话 Token 消耗'" :title="conversationId==='chief'?'Main 项目累计，含缓存，非参谋长单次会话费用':'本题/当前角色累计，含缓存，非费用'"><small>TOKEN</small><template x-for="g in tokenGroups(conversationTokenRows())" :key="g.key"><span :class="'provider-'+g.key" :title="g.title" tabindex="0"><i class="rt-token-dot" :class="'provider-dot-'+g.key" aria-hidden="true"></i><strong x-text="formatTokens(g.total)"></strong></span></template><small x-show="!conversationTokenRows().length">暂无记录</small></div><details class="rt-todo handoff-popover" x-show="conversationId!=='commander'&&conversationId!=='chief'&&(conversationAttackChain?.hops?.length||conversationAttackChain?.footholds?.length||conversationTaskCredentials?.length)" x-effect="conversationId;legionProjectId;$el.open=false" @click.outside="$el.open=false" @keydown.escape.prevent.stop="$el.open=false"><summary aria-label="查看攻击链交接卡">交接卡 <span class="handoff-tab-count" x-text="(conversationAttackChain?.hops?.length||0)+'·'+(conversationTaskCredentials?.length||0)"></span></summary><div class="rt-todo-panel" role="region" aria-label="当前题目攻击链与凭据摘要" tabindex="0"><p class="rt-todo-heading">攻击链交接卡</p><div class="handoff-popover-list"><template x-for="h in conversationAttackChain?.hops||[]" :key="'p-hop-'+h.hop"><div class="handoff-popover-item"><b x-text="'#'+h.hop+' '+h.target"></b> · <span x-text="h.access"></span><div x-text="h.method"></div></div></template><template x-for="f in conversationAttackChain?.footholds||[]" :key="'p-fh-'+f.name"><div class="handoff-popover-item"><b x-text="f.name+' ('+f.kind+')'"></b> · <span x-text="f.access"></span></div></template><template x-for="c in (conversationTaskCredentials||[]).slice(0,5)" :key="'p-cred-'+c.id"><div class="handoff-popover-item"><b x-text="c.user?c.user+':••••':'••••'"></b> <span x-text="c.verifiedOn?.length?'['+c.verifiedOn.join(', ')+']':c.source||''"></span></div></template></div><small class="rt-todo-note" x-text="'全局凭据池 '+conversationGlobalCredentialCount+' 条已同步 $DSH_CREDS_FILE'"></small><div class="mt-2 flex justify-end"><button type="button" class="handoff-btn" data-tone="accent" @click="$el.closest('details').open=false;openGraphHandoff(legionProjectId,conversationGraphId())">打开完整交接面板</button></div></div></details><button class="legion-button" x-show="conversationId!=='commander'&&conversationId!=='chief'" @click="openProject(legionProjectId,conversationGraphId())">打开 FGS</button></header>
+      <section class="wb-conversation" aria-label="会话消息流"><label class="wb-history-selector" x-show="conversationId==='commander'&&commanderSessions().length>1">会话历史<select aria-label="项目协调者历史会话" x-model="commanderLogSession" @change="selectCommanderHistory()"><option value="">当前会话</option><template x-for="(id,index) in commanderSessions()" :key="id"><option :value="id" x-text="'Session '+(index+1)+(id===legion?.campaign?.sessionId?' · 当前':' · 接力历史')"></option></template></select></label><header class="wb-conversation-heading"><div><h2 x-text="conversationTitle()"></h2><small x-show="conversationBenchmarkMetadata()" x-text="benchmarkMetadataText(conversationBenchmarkMetadata())+' · '+benchmarkPlatformStatus(conversationBenchmarkMetadata())"></small><span class="wb-task-state wb-task-chip" x-show="conversationTaskState()&&!conversationTaskState().reason&&!conversationTaskState().resume" x-text="conversationTaskState()?.label"></span><details class="wb-task-state" x-show="conversationTaskState()?.reason||conversationTaskState()?.resume"><summary x-text="conversationTaskState()?.label"></summary><p x-text="conversationTaskState()?.reason||''"></p><p x-show="conversationTaskState()?.resume" x-text="'恢复条件：'+conversationTaskState()?.resume"></p></details></div><div class="wb-token-summary" :aria-label="conversationId==='chief'?'项目协调者 Main 累计 Token':'当前会话 Token 消耗'" :title="conversationId==='chief'?'Main 项目累计，含缓存，非参谋长单次会话费用':'本题/当前角色累计，含缓存，非费用'"><small>TOKEN</small><template x-for="g in tokenGroups(conversationTokenRows())" :key="g.key"><span :class="'provider-'+g.key" :title="g.title" tabindex="0"><i class="rt-token-dot" :class="'provider-dot-'+g.key" aria-hidden="true"></i><strong x-text="formatTokens(g.total)"></strong></span></template><small x-show="!conversationTokenRows().length">暂无记录</small></div><details class="rt-todo handoff-popover" x-show="conversationId!=='commander'&&conversationId!=='chief'&&conversationTaskCredentials?.length" x-effect="conversationId;legionProjectId;$el.open=false" @click.outside="$el.open=false" @keydown.escape.prevent.stop="$el.open=false"><summary aria-label="查看明文凭据">凭据 <span class="handoff-tab-count" x-text="conversationTaskCredentials?.length||0"></span></summary><div class="rt-todo-panel" role="region" aria-label="当前题目凭据摘要" tabindex="0"><p class="rt-todo-heading">本题凭据</p><div class="handoff-popover-list"><template x-for="c in (conversationTaskCredentials||[]).slice(0,5)" :key="'p-cred-'+c.id"><div class="handoff-popover-item"><b x-text="c.user?c.user+':••••':'••••'"></b> <span x-text="c.verifiedOn?.length?'['+c.verifiedOn.join(', ')+']':c.source||''"></span></div></template></div><small class="rt-todo-note" x-text="'可用凭据池 '+conversationGlobalCredentialCount+' 条已同步 $DSH_CREDS_FILE'"></small><div class="mt-2 flex justify-end"><button type="button" class="handoff-btn" data-tone="accent" @click="$el.closest('details').open=false;openGraphHandoff(legionProjectId,conversationGraphId())">打开凭据面板</button></div></div></details><button class="legion-button" x-show="conversationId!=='commander'&&conversationId!=='chief'" @click="openProject(legionProjectId,conversationGraphId())">打开 FGS</button></header>
         <p class="console-error" role="alert" x-show="inputErrors[workbench?.input?.id]||conversationError||workbench?.chief?.error" x-text="inputErrors[workbench?.input?.id]||conversationError||workbench?.chief?.error"></p>
         <div class="wb-messages" role="log" aria-label="Project 消息"><button class="wb-history" x-show="conversationId==='chief'?chiefHasMore:conversationId==='commander'&&!isPlannerConversation()?commanderHasMore:conversationHasMore" @click="loadConversation(true)" :disabled="conversationLoading">更多记录</button><div x-data="runtimeLog()" x-effect="setRuntimeEvents(conversationRows(),conversationWorkers(),legionProjectId+':'+conversationId+(conversationId==='commander'&&!isPlannerConversation()?':'+commanderSession:''),legionProjectId,conversationGraphId(),workbench?.project?.mode)"><div class="runtime-log-controls" x-show="conversationRows().length"><label class="runtime-context-toggle" x-show="!completeHistory"><input type="checkbox" x-model="showRuntimeContext">系统上下文</label><div class="runtime-role-filters"><button type="button" @click="selectedProvider='all'" :aria-pressed="selectedProvider==='all'">全部</button><template x-for="role in runtimeRoles()" :key="role"><button type="button" @click="selectedProvider=role" :aria-pressed="selectedProvider===role" :class="providerClass(role)" x-text="providerLabel(role)"></button></template></div><select x-model="selectedRun" aria-label="筛选成员"><option value="all">全部成员</option><template x-for="run in runs" :key="run.id"><option :value="run.id" x-text="(run.label||run.worker)+' · '+runStatusLabel(run.status)"></option></template></select></div></div><p class="wb-empty" x-show="!conversationRows().length" x-text="conversationLoading?'读取中…':'暂无记录'"></p></div>
         <div class="rt-todo-bar" x-show="conversationTodos()!==null"><details class="rt-todo rt-todo-up" x-effect="conversationId;legionProjectId;$el.open=false" @click.outside="$el.open=false" @keydown.escape.prevent.stop="$el.open=false">
@@ -749,101 +749,8 @@
 
     <!-- Side panel -->
     <div class="fgs-side-panel border-l border-slate-200/60 bg-white flex flex-col overflow-hidden shrink-0 relative z-20" :style="{ width: sidePanelWidth + 'px', minWidth: sidePanelWidth + 'px', flexBasis: sidePanelWidth + 'px' }">
-      <nav class="fgs-panel-tabs flex border-b border-slate-100 shrink-0" aria-label="FGS 详情面板"><template x-for="tab in [{id:'detail',title:'节点详情'},{id:'handoff',title:'交接与凭据'},{id:'steps',title:'执行动态'},{id:'workers',title:'执行成员'},{id:'findings',title:'发现'}]" :key="tab.id"><button x-show="tab.id!=='findings'||project.project.mode==='standard'" :aria-pressed="sideTab===tab.id" @click="sideTab=tab.id;fgsPanelOpen=true;if(tab.id==='workers')loadGraphWorkerRuns()" :class="sideTab===tab.id?'text-brand-600 border-b-2 border-brand-500':'text-slate-400'"><span x-text="tab.title"></span><span class="handoff-tab-count" x-show="tab.id==='handoff'&&fgsHandoffCount()>0" x-text="fgsHandoffCount()"></span></button></template></nav>
-      <div x-show="sideTab === 'handoff'" class="flex-1 overflow-y-auto p-4" aria-label="攻击链交接卡与明文凭据">
-        <section class="handoff-section">
-          <div class="handoff-section-head">
-            <h3>攻击链交接卡</h3>
-            <div class="handoff-actions">
-              <button type="button" class="handoff-btn" x-show="!handoffEditing && fgs?.attackChain" @click="copyHandoffCard()">复制</button>
-              <button type="button" class="handoff-btn" x-show="!handoffEditing" @click="startEditHandoff()" x-text="fgs?.attackChain?'编辑':'+ 录入'"></button>
-              <button type="button" class="handoff-btn" x-show="handoffEditing" @click="handoffEditing=false" :disabled="handoffSaving">取消</button>
-              <button type="button" class="handoff-btn" data-tone="accent" x-show="handoffEditing" @click="saveHandoff()" :disabled="handoffSaving" x-text="handoffSaving?'保存中…':'保存'"></button>
-            </div>
-          </div>
-
-          <template x-if="!handoffEditing && !(fgs?.attackChain?.hops?.length || fgs?.attackChain?.footholds?.length || fgs?.attackChain?.notes)">
-            <div class="handoff-empty">暂无攻击链交接卡。<br>Worker 调用 <code>update_attack_chain</code> 后会自动沉淀每跳路径、<code>$TARGET</code> 复现命令与立足点，供并发同伴与搁置重启秒级衔接。</div>
-          </template>
-
-          <template x-if="!handoffEditing && (fgs?.attackChain?.hops?.length || fgs?.attackChain?.footholds?.length || fgs?.attackChain?.notes)">
-            <div class="space-y-3">
-              <div x-show="fgs?.attackChain?.hops?.length" class="handoff-timeline">
-                <template x-for="hop in (fgs?.attackChain?.hops || [])" :key="'hop-'+hop.hop">
-                  <article class="handoff-card">
-                    <div class="handoff-card-head">
-                      <span class="handoff-hop-num" x-text="'HOP ' + hop.hop"></span>
-                      <span class="handoff-target" x-text="hop.target"></span>
-                      <span class="handoff-access" x-text="hop.access"></span>
-                    </div>
-                    <p class="handoff-method" x-text="hop.method"></p>
-                    <span class="handoff-outcome" x-show="hop.outcome" x-text="'产出 · ' + hop.outcome"></span>
-                    <div class="handoff-repro" x-show="hop.repro">
-                      <code x-text="hop.repro"></code>
-                      <button type="button" class="cred-mini-btn" @click="copyHandoffValue(hop.repro, '已复制复现命令')">复制</button>
-                    </div>
-                    <div class="flex justify-end" x-show="fgsMatchSurfaceHandle(hop)">
-                      <button type="button" class="cred-mini-btn" @click="jumpToSurfaceFromHandoff(fgsMatchSurfaceHandle(hop))">定位攻击面</button>
-                    </div>
-                  </article>
-                </template>
-              </div>
-
-              <div x-show="fgs?.attackChain?.footholds?.length" class="handoff-timeline">
-                <div class="text-[11px] font-medium text-slate-400">已建立足点 / 隧道</div>
-                <template x-for="fh in (fgs?.attackChain?.footholds || [])" :key="'fh-'+fh.name">
-                  <article class="handoff-card">
-                    <div class="handoff-card-head">
-                      <span class="handoff-foothold-kind" :data-kind="fh.kind" x-text="footholdKindLabel(fh.kind)"></span>
-                      <span class="handoff-target" x-text="fh.name"></span>
-                      <span class="handoff-persist" :data-persistent="fh.persistent ? 'true' : 'false'"><i></i><span x-text="fh.persistent ? '持久' : '重启需重放'"></span></span>
-                    </div>
-                    <p class="handoff-method font-mono text-[11px]" x-text="fh.access"></p>
-                    <div class="handoff-repro" x-show="fh.repro">
-                      <code x-text="fh.repro"></code>
-                      <button type="button" class="cred-mini-btn" @click="copyHandoffValue(fh.repro, '已复制重建命令')">复制</button>
-                    </div>
-                    <div class="flex justify-end gap-1.5">
-                      <button type="button" class="cred-mini-btn" @click="copyHandoffValue(fh.access, '已复制接入信息')">复制接入</button>
-                      <button type="button" class="cred-mini-btn" x-show="fgsMatchSurfaceHandle(fh)" @click="jumpToSurfaceFromHandoff(fgsMatchSurfaceHandle(fh))">定位攻击面</button>
-                    </div>
-                  </article>
-                </template>
-              </div>
-
-              <div x-show="fgs?.attackChain?.notes" class="handoff-notes" x-text="fgs?.attackChain?.notes"></div>
-            </div>
-          </template>
-
-          <template x-if="handoffEditing">
-            <div class="space-y-3">
-              <div class="flex items-center justify-between"><span class="text-[11px] text-slate-400">攻击链跳点 (Hops)</span><button type="button" class="handoff-btn" @click="addDraftHop()">+ 跳点</button></div>
-              <template x-for="(hop, idx) in handoffDraft.hops" :key="'ed-hop-'+idx">
-                <div class="handoff-edit-box">
-                  <div class="flex items-center justify-between gap-2"><span class="handoff-hop-num" x-text="'HOP ' + hop.hop"></span><button type="button" class="handoff-btn" data-tone="danger" @click="removeDraftHop(idx)">移除</button></div>
-                  <div class="handoff-edit-row"><input x-model="hop.target" placeholder="目标（建议用 $TARGET）"><input x-model="hop.access" placeholder="权限（如 www-data / root）"></div>
-                  <input x-model="hop.method" placeholder="突破方式（漏洞/凭据/路径）">
-                  <input x-model="hop.repro" placeholder="参数化复现命令（可选）">
-                  <input x-model="hop.outcome" placeholder="阶段产出（可选，如 flag1 / 内网入口）">
-                </div>
-              </template>
-              <div class="flex items-center justify-between"><span class="text-[11px] text-slate-400">立足点 / 隧道 (Footholds)</span><button type="button" class="handoff-btn" @click="addDraftFoothold()">+ 立足点</button></div>
-              <template x-for="(fh, idx) in handoffDraft.footholds" :key="'ed-fh-'+idx">
-                <div class="handoff-edit-box">
-                  <div class="flex items-center justify-between gap-2"><select x-model="fh.kind" style="width:auto"><option value="webshell">WebShell</option><option value="shell">Shell</option><option value="tunnel">隧道</option><option value="session">会话</option><option value="script">脚本</option></select><label class="flex items-center gap-1.5 text-[11px] text-slate-400"><input type="checkbox" x-model="fh.persistent" style="width:auto">持久</label><button type="button" class="handoff-btn" data-tone="danger" @click="removeDraftFoothold(idx)">移除</button></div>
-                  <input x-model="fh.name" placeholder="名称（如 ws-admin / chisel-1080）">
-                  <input x-model="fh.access" placeholder="接入方式 / URL / 端口">
-                  <input x-model="fh.repro" placeholder="重建命令（可选）">
-                </div>
-              </template>
-              <div class="handoff-edit-box">
-                <span class="text-[11px] text-slate-400">交接备注（可选）</span>
-                <textarea rows="3" x-model="handoffDraft.notes" placeholder="未验证线索、容器重启注意事项等…"></textarea>
-              </div>
-            </div>
-          </template>
-        </section>
-
+      <nav class="fgs-panel-tabs flex border-b border-slate-100 shrink-0" aria-label="FGS 详情面板"><template x-for="tab in [{id:'detail',title:'节点详情'},{id:'handoff',title:'明文凭据'},{id:'steps',title:'执行动态'},{id:'workers',title:'执行成员'},{id:'findings',title:'发现'}]" :key="tab.id"><button x-show="tab.id!=='findings'||project.project.mode==='standard'" :aria-pressed="sideTab===tab.id" @click="sideTab=tab.id;fgsPanelOpen=true;if(tab.id==='workers')loadGraphWorkerRuns()" :class="sideTab===tab.id?'text-brand-600 border-b-2 border-brand-500':'text-slate-400'"><span x-text="tab.title"></span><span class="handoff-tab-count" x-show="tab.id==='handoff'&&fgsHandoffCount()>0" x-text="fgsHandoffCount()"></span></button></template></nav>
+      <div x-show="sideTab === 'handoff'" class="flex-1 overflow-y-auto p-4" aria-label="明文凭据">
         <section class="handoff-section">
           <div class="handoff-section-head">
             <h3>明文凭据</h3>
@@ -1732,7 +1639,7 @@
       </tbody>
     </table>
   </div>
-  <p class="console-empty" x-show="!loading && !filtered.length" x-text="items.length ? '没有匹配的凭据' : '全局凭据库为空。Worker 发现有效凭据时会自动写入，也可以点击右上角「录入 / 批量导入」预置常用账号密码。'"></p>
+  <p class="console-empty" x-show="!loading && !filtered.length" x-text="items.length ? '没有匹配的凭据' : '全局凭据库为空。Worker 在任务过程中发现明文密码/密钥（无论是否已验证）会自动入库，也可以点击右上角「录入 / 批量导入」预置常用账号密码。'"></p>
   <dialog x-ref="credDialog" class="console-dialog cred-dialog" aria-labelledby="cred-dialog-title" @click="if($event.target===$el&&!saving)$el.close()">
     <form class="cred-form" @submit.prevent="submitAdd()">
       <header>
@@ -2944,7 +2851,7 @@ function redxApp() {
     },
 
     async api(method, path, body) {
-      if(!/[?&]graphId=/.test(path)&&this.selectedGraphId&&this.selectedProjectId&&new RegExp('^/(v2/)?projects/'+this.selectedProjectId+'/(graph|nodes|facts|goals|steps|findings|observations|hints|intents|evidence|runs|complete|attack-chain)(/|\\?|$)').test(path))path+=(path.includes('?')?'&':'?')+'graphId='+encodeURIComponent(this.selectedGraphId);
+      if(!/[?&]graphId=/.test(path)&&this.selectedGraphId&&this.selectedProjectId&&new RegExp('^/(v2/)?projects/'+this.selectedProjectId+'/(graph|nodes|facts|goals|steps|findings|observations|hints|intents|evidence|runs|complete)(/|\\?|$)').test(path))path+=(path.includes('?')?'&':'?')+'graphId='+encodeURIComponent(this.selectedGraphId);
       const opts = { method, headers: { 'Content-Type': 'application/json' } };
       if (body) opts.body = JSON.stringify(body);
       const r = await fetch(path, opts);
@@ -4040,7 +3947,7 @@ function redxApp() {
       this.rememberProjectListScroll();
       this.graphLogEvents=[];this.graphLogHasMore=false;this.graphLogError='';
       this.fgsFocusGoal = ''; this.fgsStepFilter = ''; this.fgsSelection = null; this.fgsEdgeSelection = null; this.fgsPanelOpen = false;
-      this.handoffEditing = false; this.quickCredOpen = false; this.handoffRevealed = {};
+      this.quickCredOpen = false; this.handoffRevealed = {};
       this.selectedProjectId = id;
       this.teardownAutoFit(); if (this.cy) { this.cy.destroy(); this.cy = null; }
       this.view = 'graph';

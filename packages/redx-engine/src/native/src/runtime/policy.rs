@@ -41,8 +41,6 @@ impl NativePlanGuard {
                 | "mark_surface"
                 | "list_credentials"
                 | "record_credential"
-                | "read_attack_chain"
-                | "update_attack_chain"
                 | "evidence_read"
                 | "project_evidence_read"
                 | "sync_step"

@@ -8,4 +8,8 @@ git "$@" clone --depth=1 --filter=blob:none --no-checkout https://github.com/dan
 trap 'rm -rf "$dest"' EXIT # a half checkout would be skipped as "already exists" next run
 git -C "$dest" sparse-checkout set --no-cone --stdin < "$list"
 git "$@" -C "$dest" checkout
+rockyou_tgz="$dest/Passwords/Leaked-Databases/rockyou.txt.tar.gz"
+if [[ -f "$rockyou_tgz" && ! -f "$dest/Passwords/Leaked-Databases/rockyou.txt" ]]; then
+  tar -xzf "$rockyou_tgz" -C "$dest/Passwords/Leaked-Databases"
+fi
 trap - EXIT

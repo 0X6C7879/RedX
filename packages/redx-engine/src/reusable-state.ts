@@ -30,38 +30,21 @@ export interface CredentialInput {
   triedTargets?: string[]
 }
 
-export interface AttackHop {
-  hop: number
-  target: string
-  method: string
-  access: string
-  repro?: string
-  outcome?: string
-}
-
-export interface AttackFoothold {
-  name: string
-  kind: 'webshell' | 'shell' | 'tunnel' | 'session' | 'script'
-  access: string
-  repro?: string
-  persistent?: boolean
-}
-
-export interface AttackChainCard {
-  hops: AttackHop[]
-  footholds: AttackFoothold[]
-  notes?: string
-}
-
 const JWT_RE = /^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/
 const FLAG_RE = /^(?:flag|ctf|tsec)\{[^}\r\n]{4,}\}$/i
+const NON_SECRET_NOTE_RE = /\((?:[^)]*(?:user\s+only|not\s+disclosed|no\s+password|unknown|仅用户名|未泄露|未知|无密码)[^)]*)\)|\b(?:password\s+not\s+(?:disclosed|found|known)|user\s+only|not\s+disclosed)\b/i
 const VALID_KINDS = new Set<CredentialKind>(['password', 'key', 'token'])
-const VALID_FOOTHOLD_KINDS = new Set<AttackFoothold['kind']>(['webshell', 'shell', 'tunnel', 'session', 'script'])
 
-export function resolveCredentialScope(_mode: ProjectMode, envValue = process.env.REDX_CREDENTIAL_SCOPE): CredentialScope {
+/**
+ * Benchmark re-tests run as fresh Projects, so a cross-Project (`global`) default leaks a prior run's
+ * verified answers into the next scoring Project. Default Benchmark to `project`: still reuses credentials
+ * across the tasks of one run, but isolates other Projects. Standard (real ops) keeps `global` for learned reuse.
+ * `REDX_CREDENTIAL_SCOPE` still overrides either way.
+ */
+export function resolveCredentialScope(mode: ProjectMode, envValue = process.env.REDX_CREDENTIAL_SCOPE): CredentialScope {
   const raw = envValue?.trim().toLowerCase()
   if (raw === 'global' || raw === 'project' || raw === 'task') return raw
-  return 'global'
+  return mode === 'benchmark' ? 'project' : 'global'
 }
 
 export function parseBulkCredentialsText(
@@ -111,47 +94,10 @@ export function normalizeCredentialInput(input: CredentialInput): {
   if (kind !== 'key' && /[\r\n\x00]/.test(secret)) throw new HttpError(422, 'Non-key credential secret cannot contain newlines or NUL bytes')
   if (JWT_RE.test(secret)) throw new HttpError(422, 'Transient JWT tokens do not belong in the credential store')
   if (FLAG_RE.test(secret)) throw new HttpError(422, 'Flag strings do not belong in the credential store')
+  if (kind !== 'key' && NON_SECRET_NOTE_RE.test(secret)) throw new HttpError(422, 'Descriptive notes do not belong in the credential store')
   const cleanList = (items?: string[]) => [...new Set((items ?? []).map(s => s.trim()).filter(Boolean))].slice(0, 32)
   const source = (input.source ?? '').trim().slice(0, 160)
   return { user, secret, kind, source, verifiedOn: cleanList(input.verifiedOn), triedTargets: cleanList(input.triedTargets) }
-}
-
-export function mergeAttackChain(existing: AttackChainCard | null, patch: Partial<AttackChainCard>): AttackChainCard {
-  const hopMap = new Map<number, AttackHop>((existing?.hops ?? []).map(h => [h.hop, h]))
-  for (const h of patch.hops ?? []) {
-    if (!Number.isInteger(h.hop) || h.hop < 1 || h.hop > 32) throw new HttpError(422, 'Attack hop number must be an integer 1..32')
-    const target = h.target.trim().slice(0, 120)
-    const method = h.method.trim().slice(0, 180)
-    const access = h.access.trim().slice(0, 120)
-    if (!target || !method || !access) throw new HttpError(422, 'Attack hop requires target, method, and access')
-    hopMap.set(h.hop, {
-      hop: h.hop,
-      target,
-      method,
-      access,
-      ...(h.repro?.trim() ? { repro: h.repro.trim().slice(0, 240) } : {}),
-      ...(h.outcome?.trim() ? { outcome: h.outcome.trim().slice(0, 120) } : {}),
-    })
-  }
-  const footholdMap = new Map<string, AttackFoothold>((existing?.footholds ?? []).map(f => [f.name, f]))
-  for (const f of patch.footholds ?? []) {
-    const name = f.name.trim().slice(0, 80)
-    const access = f.access.trim().slice(0, 200)
-    if (!name || !access || !VALID_FOOTHOLD_KINDS.has(f.kind)) throw new HttpError(422, 'Invalid attack foothold entry')
-    footholdMap.set(name, {
-      name,
-      kind: f.kind,
-      access,
-      ...(f.repro?.trim() ? { repro: f.repro.trim().slice(0, 240) } : {}),
-      ...(f.persistent !== undefined ? { persistent: f.persistent } : {}),
-    })
-  }
-  const notes = patch.notes !== undefined ? patch.notes.trim().slice(0, 300) : existing?.notes
-  return {
-    hops: [...hopMap.values()].sort((a, b) => a.hop - b.hop).slice(0, 16),
-    footholds: [...footholdMap.values()].slice(0, 16),
-    ...(notes ? { notes } : {}),
-  }
 }
 
 export function formatCredentialsList(creds: TaskCredential[], limit = 25): Array<{
@@ -181,71 +127,32 @@ export function formatCredentialsList(creds: TaskCredential[], limit = 25): Arra
 export const isNegativeFactTitle = (title: string): boolean =>
   /^(?:否定|排除|未发现|无法|无效|不可达|不可用|均失败|未命中)|(?:0\s*命中|全部失败|未命中|否定确认|不可达|不可用|not found|all failed)/i.test(title.trim())
 
-export function formatAttackChainCard(
-  card: AttackChainCard | null,
-  creds: TaskCredential[],
-  options: { progress?: string; restarted?: boolean; maxChars?: number; includeCredentials?: boolean } = {},
-): string {
-  const maxChars = options.maxChars ?? 1500
-  const includeCredentials = options.includeCredentials ?? true
-  const lines: string[] = []
-  if (options.progress) lines.push(`进度: ${options.progress}`)
-  if (card?.hops.length) {
-    lines.push('攻击链:')
-    for (const h of card.hops) {
-      const parts = [`[Hop ${h.hop}] ${h.target} --(${h.method})--> ${h.access}`]
-      if (h.repro) parts.push(`复现: ${h.repro}`)
-      if (h.outcome) parts.push(`产出: ${h.outcome}`)
-      lines.push(parts.join(' | '))
-    }
-  }
-  if (card?.footholds.length) {
-    lines.push('立足点/隧道:')
-    for (const f of card.footholds) {
-      const parts = [`- ${f.name}(${f.kind}): ${f.access}`]
-      if (f.repro) parts.push(`重建: ${f.repro}`)
-      lines.push(parts.join(' | '))
-    }
-  }
-  if (includeCredentials && creds.length) {
-    lines.push('已存明文凭据(优先试):')
-    for (const c of creds.slice(0, 12)) {
-      const pair = c.user ? `${c.user}:${c.secret}` : c.secret
-      const meta = [
-        c.verifiedOn.length ? `ok@${c.verifiedOn.join(',')}` : '',
-        c.triedTargets.length ? `tried:${c.triedTargets.join(',')}` : '',
-        c.source ? `src:${c.source}` : '',
-      ].filter(Boolean).join(' ')
-      lines.push(`- ${pair}${meta ? ` (${meta})` : ''}`)
-    }
-  }
-  if (card?.notes) lines.push(`备注: ${card.notes}`)
-  const footer = (options.restarted || (card && card.hops.length >= 2))
-    ? '提示: 容器重启后外网入口会变更且内网 .2/.3/.4 角色可能漂移，请先核对端口指纹再复用 $TARGET 复现脚本。'
-    : ''
-  const body = lines.join('\n')
-  if (!footer) return body.length > maxChars ? body.slice(0, maxChars - 16) + '\n…[truncated]' : body
-  const full = body ? `${body}\n${footer}` : footer
-  if (full.length <= maxChars) return full
-  const marker = '\n…[truncated]\n'
-  const budget = Math.max(0, maxChars - marker.length - footer.length)
-  return (budget > 0 ? body.slice(0, budget) + marker : '') + footer
-}
-
 export const CREDS_FILENAME = '.redx-creds.txt'
 
-export function formatCredentialsFileContent(creds: TaskCredential[]): string {
-  const rows = [...new Set(
-    creds
-      .filter(c => c.kind !== 'key')
-      .map(c => (c.user ? `${c.user}:${c.secret}` : c.secret)),
-  )]
+export interface CredentialFileScope {
+  projectId?: string
+  taskKey?: string
+}
+
+export function formatCredentialsFileContent(creds: TaskCredential[], currentScope?: CredentialFileScope): string {
+  const nonKey = creds.filter(c => c.kind !== 'key')
+  let ordered: TaskCredential[]
+  if (currentScope?.projectId && currentScope?.taskKey) {
+    const isCurrentTask = (c: TaskCredential) => c.projectId === currentScope.projectId && c.taskKey === currentScope.taskKey
+    const currentVerified = nonKey.filter(c => isCurrentTask(c) && c.verifiedOn.length > 0)
+    const currentUnverified = nonKey.filter(c => isCurrentTask(c) && c.verifiedOn.length === 0)
+    const crossVerified = nonKey.filter(c => !isCurrentTask(c) && c.verifiedOn.length > 0)
+    ordered = [...currentVerified, ...currentUnverified, ...crossVerified]
+  } else {
+    ordered = [...nonKey.filter(c => c.verifiedOn.length > 0), ...nonKey.filter(c => c.verifiedOn.length === 0)]
+  }
+  const rows = [...new Set(ordered.map(c => (c.user ? `${c.user}:${c.secret}` : c.secret)))]
   return rows.length ? rows.join('\n') + '\n' : ''
 }
 
 /** Materializes plaintext user:secret pairs for direct consumption by bash scripts via $DSH_CREDS_FILE. */
-export function writeCredentialsFile(cwd: string, creds: TaskCredential[]): string | null {
-  const content = formatCredentialsFileContent(creds)
+export function writeCredentialsFile(cwd: string, creds: TaskCredential[], currentScope?: CredentialFileScope): string | null {
+  const content = formatCredentialsFileContent(creds, currentScope)
   if (!content) return null
   mkdirSync(cwd, { recursive: true })
   const file = path.join(cwd, CREDS_FILENAME)

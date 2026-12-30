@@ -13,7 +13,7 @@ import { EventEmitter } from 'node:events'
 import { promisify } from 'node:util'
 import { CONTEXT_FACT_SQL, INERT_SCAN_CREATOR, PLANNER_IGNORED_EVENT_SQL, factTitle, nodeContent } from './graph-content.ts'
 import { assertSurfaceStatus, normalizeSurfaceHandle, surfacePrefix } from './surface.ts'
-import { mergeAttackChain, normalizeCredentialInput, resolveCredentialScope, type AttackChainCard, type CredentialInput, type CredentialKind, type CredentialScope, type TaskCredential } from './reusable-state.ts'
+import { normalizeCredentialInput, resolveCredentialScope, type CredentialInput, type CredentialKind, type CredentialScope, type TaskCredential } from './reusable-state.ts'
 import { cacheHitRate } from './token-usage.ts'
 import { activeEvidence, DEFAULT_TACTICS, HttpError, integer, now, requiredText, isScopeId } from './types.ts'
 import type { Activity, Evidence, Fact, Finding, Goal, Graph, GraphEvent, GraphNode, Input, Json, LegionAssignment, Project, ProjectGraph, Run, Step, Worker, GraphPlanner, TaskAssignment, EngineConfig, Tactics, SurfaceEdge, SurfaceGraph, SurfaceMarkInput, SurfaceNode, SurfaceReadFilter, SurfaceStatus, SurfaceUpsertResult } from './types.ts'
@@ -314,18 +314,11 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_global_credentials_updated
         ON global_credentials(updated_at DESC);
-      CREATE TABLE IF NOT EXISTS attack_chains (
-        project_id  TEXT    NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        graph_id    TEXT    NOT NULL,
-        data        TEXT    NOT NULL,
-        updated_at  INTEGER NOT NULL,
-        PRIMARY KEY (project_id, graph_id)
-      );
     `)
     if(importCriticalKeys) for(const row of this.db.prepare('SELECT id,data FROM projects').all()){const project=JSON.parse(String(row.data));for(const key of project.criticalSignals ?? [])this.db.prepare('INSERT OR IGNORE INTO critical_keys VALUES (?,?)').run(String(row.id),String(key))}
     this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('schema', '2')
     // Only disposable duplicate indexes are retired; raw audit and Run events stay intact.
-    this.db.exec('DROP TABLE IF EXISTS trace_fts; DROP TABLE IF EXISTS trace_audit_fts; DROP TABLE IF EXISTS trace_cursors; DROP TABLE IF EXISTS jev_evaluations; DROP TABLE IF EXISTS attempt_ledger; DROP TABLE IF EXISTS channel_versions')
+    this.db.exec('DROP TABLE IF EXISTS trace_fts; DROP TABLE IF EXISTS trace_audit_fts; DROP TABLE IF EXISTS trace_cursors; DROP TABLE IF EXISTS jev_evaluations; DROP TABLE IF EXISTS attempt_ledger; DROP TABLE IF EXISTS channel_versions; DROP TABLE IF EXISTS attack_chains')
     // Counters of deleted projects would otherwise linger forever and are never read again.
     this.db.prepare("DELETE FROM counters WHERE scope NOT IN (SELECT id FROM projects) AND scope <> '__global__'").run()
     this.migrateProjectGraphs()
@@ -575,9 +568,17 @@ export class Store {
   setBenchmarkHosts(id: string, challenge: string, hosts?: string[]) {
     return this.transaction(() => {
       const project = this.writable(id)
+      const before = project.benchmarkHosts?.[challenge]
       project.benchmarkHosts = { ...project.benchmarkHosts }
-      if (hosts) project.benchmarkHosts[challenge] = hosts
-      else delete project.benchmarkHosts[challenge]
+      project.benchmarkResetFacts = { ...project.benchmarkResetFacts }
+      if (hosts) {
+        project.benchmarkHosts[challenge] = hosts
+        // A new instance starts here: remember the last Fact recorded before it.
+        if (before?.toSorted().join() !== hosts.toSorted().join()) {
+          const last = this.stmt("SELECT value FROM counters WHERE scope=? AND kind='fact'").get(id) as { value: number } | undefined
+          project.benchmarkResetFacts[challenge] = 'f' + String(last?.value ?? 0).padStart(3, '0')
+        }
+      } else { delete project.benchmarkHosts[challenge]; delete project.benchmarkResetFacts[challenge] }
       this.saveProject(project)
     })
   }
@@ -1288,40 +1289,12 @@ export class Store {
     if (!res.changes) throw new HttpError(404, 'Credential not found')
     return { deleted: true, id }
   }
-  graphReusableSummary(projectId: string): Record<string, { credentials: number; hops: number; footholds: number }> {
-    const summary: Record<string, { credentials: number; hops: number; footholds: number }> = {}
+  graphReusableSummary(projectId: string): Record<string, { credentials: number }> {
+    const summary: Record<string, { credentials: number }> = {}
     for (const row of this.stmt("SELECT graph_id, COUNT(*) AS n FROM global_credentials WHERE project_id=? AND graph_id<>'' GROUP BY graph_id").all(projectId) as Array<{ graph_id: string; n: number }>) {
-      summary[row.graph_id] = { credentials: Number(row.n), hops: 0, footholds: 0 }
-    }
-    for (const row of this.stmt('SELECT graph_id, data FROM attack_chains WHERE project_id=?').all(projectId) as Array<{ graph_id: string; data: string }>) {
-      const card = JSON.parse(row.data) as AttackChainCard
-      const cur = summary[row.graph_id] ?? { credentials: 0, hops: 0, footholds: 0 }
-      cur.hops = card.hops.length
-      cur.footholds = card.footholds.length
-      summary[row.graph_id] = cur
+      summary[row.graph_id] = { credentials: Number(row.n) }
     }
     return summary
-  }
-  getAttackChain(projectId: string, graphId?: string): AttackChainCard | null {
-    this.project(projectId)
-    const resolved = this.resolveSurfaceGraphId(projectId, graphId)
-    const row = this.stmt('SELECT data FROM attack_chains WHERE project_id=? AND graph_id=?').get(projectId, resolved) as { data: string } | undefined
-    return row ? JSON.parse(String(row.data)) as AttackChainCard : null
-  }
-  upsertAttackChain(projectId: string, patch: Partial<AttackChainCard>, options?: { graphId?: string; replace?: boolean }): AttackChainCard {
-    return this.transaction(() => {
-      this.writable(projectId)
-      const resolved = this.resolveSurfaceGraphId(projectId, options?.graphId)
-      const existing = options?.replace ? null : this.getAttackChain(projectId, resolved)
-      const next = mergeAttackChain(existing, patch)
-      if (!next.hops.length && !next.footholds.length && !next.notes) {
-        this.stmt('DELETE FROM attack_chains WHERE project_id=? AND graph_id=?').run(projectId, resolved)
-        return next
-      }
-      this.stmt('INSERT INTO attack_chains(project_id,graph_id,data,updated_at) VALUES (?,?,?,?) ON CONFLICT(project_id,graph_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at')
-        .run(projectId, resolved, JSON.stringify(next), Date.now())
-      return next
-    })
   }
   private markStepSurfacesInProgress(step: Step) {
     if (!step.surfaceHandles?.length || !step.graphId) return

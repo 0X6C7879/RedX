@@ -157,7 +157,7 @@ export function toolsSectionText(toolsDir: string): string {
     const directory = process.env[variable] ?? path.join(toolsDir, sub)
     if (existsSync(directory)) lines.push(`${text}：$${variable}（${directory}）`)
   }
-  group('wordlists', 'REDX_WORDLISTS_DIR', '字典（SecLists 精简子集、enterprise-weak-passwords.txt、flag_hunting.txt）')
+  group('wordlists', 'REDX_WORDLISTS_DIR', '字典（enterprise-weak-passwords.txt、SecLists/Passwords/Common-Credentials/{xato-net-10-million-passwords-1000,10k-most-common}.txt、SecLists/Passwords/Leaked-Databases/rockyou.txt、SecLists/Usernames/top-usernames-shortlist.txt、SecLists/Discovery/Web-Content/common.txt）')
   group('payloads', 'REDX_PAYLOADS_DIR', 'Payload 库 PayloadsAllTheThings')
   group('poc', 'REDX_POC_DIR', 'PoC 参考')
   group('bin', 'REDX_TOOLS_BIN', '靶机隧道文件（按目标 OS/arch 选择上传，非本机工具）')
