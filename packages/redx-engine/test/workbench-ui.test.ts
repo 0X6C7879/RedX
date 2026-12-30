@@ -149,7 +149,7 @@ test('Todo follows the actual planner conversation, clears on switches and refre
  assert.equal(a.todoHeading(a.workbench.project.mode),'题目计划');
  let release!:(v:any)=>void;a.api=()=>new Promise(r=>release=r);const switching=a.selectConversation('B');assert.equal(a.conversationTodos().length,0);
  release({todos:[{content:'B route',status:'in_progress'}],events:[],messages:[],graphEvents:[],cursor:0,eventCursor:0,before:null,hasMore:false});await switching;assert.equal(a.conversationTodos()[0].content,'B route');
- assert.equal((html.match(/class="rt-todo-panel"/g)||[]).length,2);assert(!html.includes('fgs-todo-item'));assert(!html.includes('<h3>TodoList</h3>'));
+ assert.equal((html.match(/class="rt-todo-panel"/g)||[]).length,3);assert(!html.includes('fgs-todo-item'));assert(!html.includes('<h3>TodoList</h3>'));
  const css=readFileSync(new URL('../../../static/legion.css',import.meta.url),'utf8');assert.match(css,/width:20rem; max-height:20rem/);assert.match(css,/text-decoration:line-through/);assert.match(css,/focus-visible/);
 });
 

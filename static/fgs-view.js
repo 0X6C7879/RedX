@@ -217,4 +217,150 @@ window.redxFgsView = {
   fgsVisibleSteps() { return (this.fgs?.steps || []).filter(s => !s.deleted && (!this.fgsStepFilter || s.goalId === this.fgsStepFilter)); },
   fgsOpenReference(id) { const n = this.fgs?.nodes.find(n => n.id === id); if (n) this.selectFgsNode(n.nodeType, id); else if (this.fgsReferenceSteps().some(s => s.id === id && !s.deleted)) this.selectFgsNode('step', id); },
 
+  handoffEditing: false,
+  handoffSaving: false,
+  handoffDraft: { hops: [], footholds: [], notes: '' },
+  handoffRevealed: {},
+  quickCredOpen: false,
+  quickCredSaving: false,
+  quickCred: { user: '', secret: '', kind: 'password', source: '', verifiedOn: '' },
+  fgsHandoffCount() {
+    return (this.fgs?.attackChain?.hops?.length || 0) + (this.fgs?.attackChain?.footholds?.length || 0) + (this.fgs?.credentials?.length || 0);
+  },
+  credentialScopeLabel(scope) { return ({ global: '全局共享', project: '项目共享', task: '单题隔离' })[scope] || '全局共享'; },
+  footholdKindLabel(kind) { return ({ webshell: 'WebShell', shell: 'Shell', tunnel: '隧道', session: '会话', script: '脚本' })[kind] || kind; },
+  fgsMatchSurfaceHandle(item) {
+    const nodes = this.fgs?.surface?.nodes || [];
+    if (!nodes.length || !item) return '';
+    const probes = [item.name, item.target, item.access].filter(Boolean).map(s => String(s).toLowerCase());
+    const exact = nodes.find(n => probes.includes(n.handle.toLowerCase()));
+    if (exact) return exact.handle;
+    const partial = nodes.find(n => {
+      const h = n.handle.toLowerCase();
+      return probes.some(p => p.length >= 4 && (h.includes(p) || p.includes(h)));
+    });
+    return partial?.handle || '';
+  },
+  jumpToSurfaceFromHandoff(handle) {
+    if (!handle) return;
+    this.setFgsMode('surface');
+    this.$nextTick(() => this.focusOverviewNode(handle));
+  },
+  async copyHandoffValue(text, label = '已复制') {
+    try {
+      await navigator.clipboard.writeText(text);
+      this.showToast(label);
+    } catch {
+      this.showToast('复制失败', 'error');
+    }
+  },
+  copyHandoffCard() {
+    const card = this.fgs?.attackChain;
+    const lines = [];
+    if (card?.hops?.length) {
+      lines.push('攻击链:');
+      for (const h of card.hops) lines.push(`[Hop ${h.hop}] ${h.target} --(${h.method})--> ${h.access}${h.repro ? ' | 复现: ' + h.repro : ''}${h.outcome ? ' | 产出: ' + h.outcome : ''}`);
+    }
+    if (card?.footholds?.length) {
+      lines.push('立足点:');
+      for (const f of card.footholds) lines.push(`- ${f.name}(${f.kind}): ${f.access}${f.repro ? ' | 重建: ' + f.repro : ''}`);
+    }
+    if (card?.notes) lines.push('备注: ' + card.notes);
+    if (!lines.length) { this.showToast('当前暂无交接卡内容'); return; }
+    void this.copyHandoffValue(lines.join('\n'), '已复制攻击链交接卡');
+  },
+  startEditHandoff() {
+    const card = this.fgs?.attackChain || {};
+    this.handoffDraft = {
+      hops: (card.hops || []).map(h => ({ hop: h.hop, target: h.target || '', method: h.method || '', access: h.access || '', repro: h.repro || '', outcome: h.outcome || '' })),
+      footholds: (card.footholds || []).map(f => ({ name: f.name || '', kind: f.kind || 'shell', access: f.access || '', repro: f.repro || '', persistent: !!f.persistent })),
+      notes: card.notes || '',
+    };
+    this.handoffEditing = true;
+  },
+  addDraftHop() {
+    const nextHop = this.handoffDraft.hops.reduce((m, h) => Math.max(m, Number(h.hop) || 0), 0) + 1;
+    this.handoffDraft.hops.push({ hop: nextHop, target: '$TARGET', method: '', access: '', repro: '', outcome: '' });
+  },
+  removeDraftHop(index) { this.handoffDraft.hops.splice(index, 1); },
+  addDraftFoothold() {
+    this.handoffDraft.footholds.push({ name: '', kind: 'shell', access: '', repro: '', persistent: false });
+  },
+  removeDraftFoothold(index) { this.handoffDraft.footholds.splice(index, 1); },
+  async saveHandoff() {
+    if (this.handoffSaving) return;
+    this.handoffSaving = true;
+    try {
+      const hops = this.handoffDraft.hops
+        .filter(h => h.target.trim() || h.method.trim() || h.access.trim())
+        .map((h, i) => ({
+          hop: Number(h.hop) || i + 1,
+          target: h.target.trim(),
+          method: h.method.trim(),
+          access: h.access.trim(),
+          ...(h.repro.trim() ? { repro: h.repro.trim() } : {}),
+          ...(h.outcome.trim() ? { outcome: h.outcome.trim() } : {}),
+        }));
+      const footholds = this.handoffDraft.footholds
+        .filter(f => f.name.trim() || f.access.trim())
+        .map(f => ({
+          name: f.name.trim(),
+          kind: f.kind || 'shell',
+          access: f.access.trim(),
+          ...(f.repro.trim() ? { repro: f.repro.trim() } : {}),
+          persistent: !!f.persistent,
+        }));
+      const updated = await this.api('PUT', `/v2/projects/${encodeURIComponent(this.selectedProjectId)}/attack-chain`, {
+        hops,
+        footholds,
+        notes: this.handoffDraft.notes,
+        replace: true,
+      });
+      if (this.fgs) this.fgs.attackChain = (updated.hops.length || updated.footholds.length || updated.notes) ? updated : null;
+      this.handoffEditing = false;
+      this.showToast('攻击链交接卡已保存');
+    } catch (e) {
+      this.showToast(e.message, 'error');
+    } finally {
+      this.handoffSaving = false;
+    }
+  },
+  async submitQuickCred() {
+    if (this.quickCredSaving) return;
+    if (!this.quickCred.secret.trim()) { this.showToast('请输入密码 / 密钥 / Token', 'error'); return; }
+    this.quickCredSaving = true;
+    try {
+      const verifiedOn = this.quickCred.verifiedOn.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
+      await this.api('POST', '/v2/credentials', {
+        projectId: this.selectedProjectId,
+        graphId: this.selectedGraphId,
+        taskKey: this.fgs?.graph?.taskKey || '',
+        credentials: [{
+          user: this.quickCred.user.trim(),
+          secret: this.quickCred.secret,
+          kind: this.quickCred.kind,
+          source: this.quickCred.source.trim() || '手动录入',
+          ...(verifiedOn.length ? { verifiedOn } : {}),
+        }],
+      });
+      this.quickCred = { user: '', secret: '', kind: 'password', source: '', verifiedOn: '' };
+      this.quickCredOpen = false;
+      await this.loadProject(this.selectedProjectId);
+      this.showToast('凭据已加入全局凭据库并同步到 Worker');
+    } catch (e) {
+      this.showToast(e.message, 'error');
+    } finally {
+      this.quickCredSaving = false;
+    }
+  },
+  async deleteTaskCred(id) {
+    try {
+      await this.api('DELETE', '/v2/credentials/' + encodeURIComponent(id));
+      await this.loadProject(this.selectedProjectId);
+      this.showToast('已从全局凭据库删除');
+    } catch (e) {
+      this.showToast(e.message, 'error');
+    }
+  },
+
 };

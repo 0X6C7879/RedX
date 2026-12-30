@@ -320,8 +320,8 @@ export async function apply(ctx, options) {
             resolve: () => {
               const latest = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: step?.taskKey }) : []
               const content = formatCredentialsFileContent(latest)
-              if (content && content !== lastCredsContent) {
-                lastCredsFile = writeCredentialsFile(cwd, latest)
+              if (content !== lastCredsContent) {
+                lastCredsFile = content ? writeCredentialsFile(cwd, latest) : null
                 lastCredsContent = content
               }
               return lastCredsFile ? { DSH_CREDS_FILE: lastCredsFile } : {}

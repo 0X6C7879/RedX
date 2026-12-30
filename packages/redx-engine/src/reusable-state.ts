@@ -4,10 +4,11 @@ import { HttpError } from './types.ts'
 import type { ProjectMode } from '../../redx-dsh/src/roles.ts'
 
 export type CredentialKind = 'password' | 'key' | 'token'
-export type CredentialScope = 'task' | 'project'
+export type CredentialScope = 'global' | 'project' | 'task'
 
 export interface TaskCredential {
   id: string
+  projectId: string
   taskKey: string
   graphId: string
   user: string
@@ -57,10 +58,37 @@ const FLAG_RE = /^(?:flag|ctf|tsec)\{[^}\r\n]{4,}\}$/i
 const VALID_KINDS = new Set<CredentialKind>(['password', 'key', 'token'])
 const VALID_FOOTHOLD_KINDS = new Set<AttackFoothold['kind']>(['webshell', 'shell', 'tunnel', 'session', 'script'])
 
-export function resolveCredentialScope(mode: ProjectMode, envValue = process.env.REDX_CREDENTIAL_SCOPE): CredentialScope {
+export function resolveCredentialScope(_mode: ProjectMode, envValue = process.env.REDX_CREDENTIAL_SCOPE): CredentialScope {
   const raw = envValue?.trim().toLowerCase()
-  if (raw === 'project' || raw === 'task') return raw
-  return mode === 'benchmark' ? 'task' : 'project'
+  if (raw === 'global' || raw === 'project' || raw === 'task') return raw
+  return 'global'
+}
+
+export function parseBulkCredentialsText(
+  text: string,
+  defaults: { kind?: CredentialKind; source?: string } = {},
+): CredentialInput[] {
+  const kind = defaults.kind ?? 'password'
+  const source = defaults.source?.trim() || '手动导入'
+  const items: CredentialInput[] = []
+  const seen = new Set<string>()
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    let user = ''
+    let secret = line
+    const sep = line.indexOf(':')
+    if (sep >= 0 && kind !== 'key') {
+      user = line.slice(0, sep).trim()
+      secret = line.slice(sep + 1).trim()
+    }
+    if (!secret) continue
+    const key = `${user}\0${secret}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    items.push({ user, secret, kind, source })
+  }
+  return items
 }
 
 export function normalizeCredentialInput(input: CredentialInput): {
@@ -135,6 +163,7 @@ export function formatCredentialsList(creds: TaskCredential[], limit = 25): Arra
   verifiedOn?: string[]
   triedTargets?: string[]
   taskKey?: string
+  projectId?: string
 }> {
   return creds.slice(0, limit).map(c => ({
     id: c.id,
@@ -144,7 +173,8 @@ export function formatCredentialsList(creds: TaskCredential[], limit = 25): Arra
     ...(c.source ? { source: c.source } : {}),
     ...(c.verifiedOn.length ? { verifiedOn: c.verifiedOn } : {}),
     ...(c.triedTargets.length ? { triedTargets: c.triedTargets } : {}),
-    taskKey: c.taskKey,
+    ...(c.taskKey ? { taskKey: c.taskKey } : {}),
+    ...(c.projectId ? { projectId: c.projectId } : {}),
   }))
 }
 

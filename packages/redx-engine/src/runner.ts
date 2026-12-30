@@ -130,7 +130,7 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
         }
         return preformatted(JSON.stringify({ saved: res.count, ids: res.saved.map(c => c.id) }), res)
       }),
-      tool('list_credentials', "查已沉淀的明文凭据库（按 REDX_CREDENTIAL_SCOPE 隔离）；认证/爆破前优先使用。", Type.Object({}, { additionalProperties: false }), () => {
+      tool('list_credentials', "查已沉淀的明文凭据库（默认全局共享，按本题→本项目→已验证优先排序）；认证/爆破前优先使用。", Type.Object({}, { additionalProperties: false }), () => {
         const creds = store.listCredentials(run.projectId, { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
         return { count: creds.length, credentials: formatCredentialsList(creds, 50) }
       }, false, () => true),
@@ -231,11 +231,8 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
       return preformatted(JSON.stringify(compact), synced)
     }))
     tools.push(
-      tool('submit_fact', `发布增量确证 Fact（含带条件实测否定，不含工具/API 故障）。title 带关键条件，description≤${FACT_DESCRIPTION_MAX_CHARS}字仅写结论/范围/凭据/排除依据（完整输出/测试矩阵存文件挂 evidence[].path）。`, Type.Object({ title: Type.String({ minLength: 1 }), description: Type.String({ minLength: 1 }), evidence: Type.Array(Type.Object({ path: Type.String({ minLength: 1 }), description: Type.Optional(Type.String()) }), { minItems: 1 }) }, { additionalProperties: false }), args => {
+      tool('submit_fact', `发布增量确证 Fact（含带条件实测否定，不含工具/API 故障）。title 带关键条件，description≤${FACT_DESCRIPTION_MAX_CHARS}字仅写结论/范围/凭据/排除依据（完整输出/测试矩阵存文件挂 evidence[].path）。`, Type.Object({ title: Type.String({ minLength: 1 }), description: Type.String({ minLength: 1, maxLength: FACT_DESCRIPTION_MAX_CHARS, description: '仅写结论/范围/凭据/排除依据，完整输出或测试矩阵存文件挂 evidence[].path' }), evidence: Type.Array(Type.Object({ path: Type.String({ minLength: 1 }), description: Type.Optional(Type.String()) }), { minItems: 1 }) }, { additionalProperties: false }), args => {
         const trimmed = args.description.trim()
-        if (trimmed.length > FACT_DESCRIPTION_MAX_CHARS) {
-          throw new HttpError(422, `Fact description is ${trimmed.length} chars (max ${FACT_DESCRIPTION_MAX_CHARS}); keep only concise conclusions/scope/credentials in description and save full logs or test matrices to workspace files in evidence[].path`)
-        }
         const storage = new ProjectEvidence(store, config.workspaceRoot)
         const evidence = args.evidence.map(item => {
           const source = { path: item.path, description: item.description?.trim() || item.path, runId: run.id }
@@ -402,7 +399,7 @@ function executionContext(store:Store,run:Run) {
     ...(step ? { dependencies: [...new Set([...step.sourceIds,...prerequisiteFacts])].filter(id=>id!==origin.id).map(id=>readView(store.readNode(run.projectId,id))) } : {}),
     ...targets,
     ...(attackChainText ? { attackChain: attackChainText } : {}),
-    ...(creds.length ? { credentials: formatCredentialsList(creds, 20), ...(hasFileCreds ? { credsFile: CREDS_FILENAME } : {}) } : {}),
+    ...(creds.length ? { credentials: formatCredentialsList(creds, 15), ...(creds.length > 15 ? { globalCredsTotal: creds.length } : {}), ...(hasFileCreds ? { credsFile: CREDS_FILENAME } : {}) } : {}),
     ...(recentBackgroundHits.length ? { recentBackgroundHits } : {}),
     ...(run.handoff ? { handoff: { confirmedState: run.handoff, predecessorRunId: run.predecessorRunId } } : {}),
     ...(hints.length ? { hints: { unverified: true, items: hints.slice(0, 8).map(h => ({ id: h.id, content: h.content })), hasMore: hints.length > 8,
@@ -507,7 +504,7 @@ export function plannerContext(store: Store, run: Run, maxSteps: number | null, 
     ...(!incremental ? { ...benchmarkContext(store,run.projectId), scope:{id:graph.originId,description:scoped.node<Fact>(run.projectId,graph.originId,'fact').description}, goal:{id:goal.id,description:goal.description,status:goal.status}, ...(isStandard?{}:{mission:planner.description}) } : {}),
     ...targets,
     ...(attackChainText ? { attackChain: attackChainText } : {}),
-    ...(creds.length ? { credentials: formatCredentialsList(creds, 20) } : {}),
+    ...(creds.length ? { credentials: formatCredentialsList(creds, 15), ...(creds.length > 15 ? { globalCredsTotal: creds.length } : {}) } : {}),
     ...(recentBackgroundHits.length ? { recentBackgroundHits } : {}),
     ...(progress ? { platformProgress:`${progress.correct_flag_count??'?'}/${progress.flag_count??'?'} (platform, not local submissions)` } : {}),
     planningCapacity:scoped.planningCapacity(run.projectId,maxSteps),

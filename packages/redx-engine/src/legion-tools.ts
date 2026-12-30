@@ -17,8 +17,16 @@ import type { Step, Goal, GraphPlanner } from './types.ts'
 import { activeEvidence, HttpError } from './types.ts'
 import { LegionStore } from './legion-store.ts'
 import { boundNonExecResult } from './result-summary.ts'
-import { eventViews } from './graph-content.ts'
+import { eventViews, nodeView } from './graph-content.ts'
 import { rewriteToolNames } from '../../redx-dsh/src/tool-domains.ts'
+
+const SLIM_NODE_KINDS = new Set(['goal', 'step', 'fact', 'finding'])
+/** Model-facing tool content drops a node's storage identity and empty fields; details keeps the full object. */
+const slimNodes = (value: unknown): unknown =>
+  Array.isArray(value) ? value.map(slimNodes)
+    : value && typeof value === 'object' && SLIM_NODE_KINDS.has((value as { kind?: string }).kind ?? '')
+      ? nodeView(value as Record<string, unknown>)
+      : value
 
 const CONCURRENCY_SAFE_LEGION_TOOLS: Record<string, (args: any) => boolean> = {
   legion_board: () => true,
@@ -55,7 +63,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
       const result = await execute(args, signal)
       if (isCoordinator && benchmark && ['legion_spawn', 'legion_park', 'legion_reactivate', 'legion_reassign', 'legion_commander_model', 'legion_adjust'].includes(name)) legion.checkpointState(projectId!, name)
       const value = JSON.parse(JSON.stringify(result))
-      return boundNonExecResult(name, args, { content: [{ type: 'text' as const, text: JSON.stringify(value) }], details: value, ...((typeof terminate === 'function' ? terminate(args, value) : terminate) ? { terminate: true } : {}) })
+      return boundNonExecResult(name, args, { content: [{ type: 'text' as const, text: JSON.stringify(slimNodes(value)) }], details: value, ...((typeof terminate === 'function' ? terminate(args, value) : terminate) ? { terminate: true } : {}) })
     },
   })
   const project = (_args?: any) => { if (isCoordinator) store.project(projectId!); return projectId! }
@@ -174,7 +182,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
     const benchmarkRoster = tool('legion_roster', "读真实 Soldier/General Run（活跃优先、最新在前，可按 taskKey/activeOnly 过滤），不把自述作 Fact。", Type.Object({ ...(isCoordinator ? { taskKey: Type.Optional(text) } : {}), activeOnly: Type.Optional(Type.Boolean()) }, { additionalProperties: false }), args => readWorkerInstances(store, projectId!, { limit: 100, includeActive: true }).workers
       .filter(w => (isCoordinator || w.graphId === step?.graphId) && (!args.taskKey || w.taskKey === args.taskKey) && (!args.activeOnly || activeStatuses.has(w.status)))
       .sort((a, b) => Number(activeStatuses.has(b.status)) - Number(activeStatuses.has(a.status)) || b.cursor - a.cursor)
-      .map(w => ({ runId: w.id, label: w.label, stepId: w.stepId, role: w.role, taskKey: w.taskKey, status: w.status, worker: w.worker, facts: w.facts, tokens: w.tokens, elapsedMs: w.elapsedMs, predecessorRunId: w.predecessorRunId, error: w.error })))
+      .map(w => ({ runId: w.id, stepId: w.stepId, role: w.role, taskKey: w.taskKey, status: w.status, worker: w.worker, facts: w.facts, tokens: w.tokens, elapsedMs: w.elapsedMs, ...(w.predecessorRunId ? { predecessorRunId: w.predecessorRunId } : {}), ...(w.error ? { error: w.error } : {}) })))
     if (isCoordinator) {
       return [
         benchmarkRoster,

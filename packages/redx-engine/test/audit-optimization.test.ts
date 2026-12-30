@@ -49,7 +49,7 @@ test('FGS exposes no direct Goal/Step edits, evidence or Hint deletion', () => {
   const {store} = fixture()
   try {
     const router = routes(); graphRoutes(router, store)
-    assert.ok(![...router.handlers.keys()].some(key => key.startsWith('DELETE ')))
+    assert.ok(![...router.handlers.keys()].some(key => key.startsWith('DELETE ') && !key.includes('/credentials')))
     assert.ok(!router.handlers.has('PATCH /v2/projects/:project/steps/:node'))
   } finally { store.close() }
 })

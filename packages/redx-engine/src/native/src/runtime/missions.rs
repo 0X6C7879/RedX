@@ -25,7 +25,7 @@ const EXECUTOR_RULES: &str = "\n\
 - 有真实 Fact 后用 finish_step({summary}) 结束，结果自动汇总给规划者；紧急阻塞或跨分工协调才发消息给 taskPlanner。\n\
 - 模型/API/工具故障且无目标证据时，用 finish_step({status:\"failed\",summary}) 如实结束，不伪造 Fact。\n\
 - 发现旧 Fact 有误，新增纠正 Fact，写明旧 ID、矛盾和证据。";
-const FACT: &str = "Fact（submit_fact）：确证即交，不攒。只交增量结论：新入口/凭据/版本/漏洞触发，或带条件的实测否定；不交过程输出、重复项和工具故障。title 写带关键条件的结论，不超出实测（测了身份 A 访问 /admin 返回 403，就只写身份 A）；description≤1200字仅写 host:port、版本、结论与排除依据，完整输出/测试矩阵存文件填 evidence.path。拿下明文凭据用 record_credential 入库，拿下立足点/隧道/新跳数用 update_attack_chain 记参数化($TARGET)复现命令。";
+const FACT: &str = "Fact（submit_fact）：确证即交，不攒。只交增量结论：新入口/凭据/版本/漏洞触发，或带条件的实测否定；不交过程输出、重复项和工具故障。title 写带关键条件的结论，不超出实测（测了身份 A 访问 /admin 返回 403，就只写身份 A）；description 仅写 host:port、版本、结论与排除依据，完整输出/测试矩阵存文件填 evidence.path（超限由工具 schema 拦截，勿粘贴完整矩阵）。拿下明文凭据用 record_credential 入库，拿下立足点/隧道/新跳数用 update_attack_chain 记参数化($TARGET)复现命令。";
 const EXECUTION: &str = "执行：默认用 bash 一次性命令或脚本；已建立的 WebShell/SSH/TCP 通道直接复用；需要交互 stdin 才用 terminal（若启用，不跨 Run）。长命令用 run_in_background 等通知，不用 nohup/sleep 轮询。产物存当前工作目录，用相对路径。执行契约的 parallelSteps 是同伴在做的方向，不重复。\n认证探测按序分层：① 先试启动上下文 credentials / .redx-creds.txt（$DSH_CREDS_FILE）横向扫全部已发现服务；② 有文件读/RCE 先读配置、.env、初始化脚本、源码连接串与备份取明文；③ 无验证码 HTTP 登录面优先用 $REDX_WORDLISTS_DIR/enterprise-weak-passwords.txt + 产品/域名衍生（≤300 组）快测完再判否定；④ 慢速服务（SSH 等）限 ≤50 组高信号试探，无明确线索禁止跑大字典 rockyou 或百万级离线穷举。宿主为 ";
 const EXECUTION_END: &str = "，命令按宿主实际工具写（不假定 GNU timeout/grep），远端系统单独辨认。";
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { serveEngine } from '../src/index.ts'
 import { Store } from '../src/store.ts'
 import { LegionStore } from '../src/legion-store.ts'
 import { createPlanGuard } from '../src/plan-guard.ts'
@@ -81,7 +82,7 @@ test('P1/P2: submit_fact enforces 1200-char description cap and returns compact 
 
   await assert.rejects(
     submit.execute('over', { title: 'Too long', description: 'A'.repeat(FACT_DESCRIPTION_MAX_CHARS + 1), evidence: [{ path: 'proof.txt' }] }),
-    /max 1200/,
+    /1200/,
   )
 
   const ok = await submit.execute('ok', { title: 'Concise hit', description: 'Admin panel verified on :8080', evidence: [{ path: 'proof.txt' }] })
@@ -114,8 +115,9 @@ test('P3/S5: plaintext credential store, REDX_CREDENTIAL_SCOPE, attack-chain car
   const store = new Store(':memory:')
   t.after(() => store.close())
 
-  assert.equal(resolveCredentialScope('benchmark', undefined), 'task')
-  assert.equal(resolveCredentialScope('standard', undefined), 'project')
+  assert.equal(resolveCredentialScope('benchmark', undefined), 'global')
+  assert.equal(resolveCredentialScope('standard', undefined), 'global')
+  assert.equal(resolveCredentialScope('benchmark', 'task'), 'task')
   assert.equal(resolveCredentialScope('benchmark', 'project'), 'project')
 
   const p = store.createProject({ mode: 'benchmark', title: 'bm', origin: 'local', goal: 'verify' }).project
@@ -164,10 +166,21 @@ test('P3/S5: plaintext credential store, REDX_CREDENTIAL_SCOPE, attack-chain car
   // Materialized .redx-creds.txt exists with plaintext user:secret
   assert.equal(readFileSync(path.join(run1.workspaceRoot, CREDS_FILENAME), 'utf8').trim(), 'admin:DemoPass@2023')
 
-  // Benchmark default scope isolates credentials per taskKey; missing taskKey returns []; explicit project scope shares them
+  // Global default shares credentials across tasks & projects while isolating triedTargets per scope; explicit task/project scopes still work
   assert.equal(store.listCredentials(p.id, { graphId: g2.id, taskKey: 'b-02', scope: 'task' }).length, 0)
   assert.equal(store.listCredentials(p.id, { scope: 'task' }).length, 0)
   assert.equal(store.listCredentials(p.id, { graphId: g2.id, taskKey: 'b-02', scope: 'project' }).length, 1)
+  assert.equal(store.listCredentials(p.id, { graphId: g2.id, taskKey: 'b-02' }).length, 1)
+
+  // Cross-project sharing & per-scope triedTargets isolation (10.10.0.2 failure in p1 must NOT leak into p2)
+  store.upsertCredentials(p.id, [{ user: 'admin', secret: 'DemoPass@2023', triedTargets: ['10.10.0.2:22'] }], { graphId: g1.id, taskKey: 'b-01' })
+  const pOther = store.createProject({ mode: 'standard', title: 'other', origin: 'local', goal: 'verify' }).project
+  const gOther = store.projectGraphs(pOther.id)[0]
+  const otherCreds = store.listCredentials(pOther.id, { graphId: gOther.id })
+  assert.equal(otherCreds.length, 1)
+  assert.equal(otherCreds[0].secret, 'DemoPass@2023')
+  assert.deepEqual(otherCreds[0].triedTargets, [], 'triedTargets must stay scoped to its originating task')
+  assert.deepEqual(store.listCredentials(p.id, { graphId: g1.id, taskKey: 'b-01' })[0].triedTargets, ['10.10.0.2:22'])
 
   // Launch context auto-injects attackChain without duplicating credentials, plus credentials, credsFile, and sibling delayed HITs
   const ctx = launchContext(store, run1.id) as Record<string, any>
@@ -193,17 +206,24 @@ test('P3/S5: plaintext credential store, REDX_CREDENTIAL_SCOPE, attack-chain car
   assert.ok(longCard.length <= 600)
   assert.match(longCard, /角色可能漂移/)
 
-  // Only key credentials must NOT advertise credsFile
-  const s2 = store.forGraph(p.id, g2.id)
-  const step2 = s2.addStep(p.id, { role: 'soldier', taskKey: 'b-02', description: 'ssh', sourceIds: [g2.originId] })
-  const run2 = store.claim(p.id, 'execute', worker, step2.id)
-  run2.workspaceRoot = path.join(root, p.id, 'agents', 'b-02', run2.id)
-  mkdirSync(run2.workspaceRoot, { recursive: true })
-  store.saveRun(run2)
-  store.upsertCredentials(p.id, [{ user: 'root', secret: '-----BEGIN KEY-----abc', kind: 'key' }], { graphId: g2.id, taskKey: 'b-02' })
-  const ctxKeyOnly = launchContext(store, run2.id) as Record<string, any>
-  assert.equal(ctxKeyOnly.credentials.length, 1)
-  assert.equal(ctxKeyOnly.credsFile, undefined)
+  // Only key credentials (when no non-key password exists in pool) must NOT advertise credsFile
+  const keyOnlyStore = new Store(':memory:')
+  try {
+    const pk = keyOnlyStore.createProject({ mode: 'benchmark', title: 'key-only', origin: 'local', goal: 'verify' }).project
+    const gk = keyOnlyStore.createGraph(pk.id, { taskKey: 'k-01', title: 'k-01', origin: 't', goal: 'solve' })
+    const sk = keyOnlyStore.forGraph(pk.id, gk.id)
+    const stepk = sk.addStep(pk.id, { role: 'soldier', taskKey: 'k-01', description: 'ssh', sourceIds: [gk.originId] })
+    const runk = keyOnlyStore.claim(pk.id, 'execute', worker, stepk.id)
+    runk.workspaceRoot = path.join(root, pk.id, 'agents', 'k-01', runk.id)
+    mkdirSync(runk.workspaceRoot, { recursive: true })
+    keyOnlyStore.saveRun(runk)
+    keyOnlyStore.upsertCredentials(pk.id, [{ user: 'root', secret: '-----BEGIN KEY-----abc', kind: 'key' }], { graphId: gk.id, taskKey: 'k-01' })
+    const ctxKeyOnly = launchContext(keyOnlyStore, runk.id) as Record<string, any>
+    assert.equal(ctxKeyOnly.credentials.length, 1)
+    assert.equal(ctxKeyOnly.credsFile, undefined)
+  } finally {
+    keyOnlyStore.close()
+  }
 
   // NativePlanGuard allows all 4 credential/chain tools across planVersion bumps
   const liveStep1 = s1.node<Step>(p.id, step1.id, 'step')
@@ -427,4 +447,85 @@ elif cmd == 'close':
   await finishBenchmarkTask(store, config, p.id, 'A')
   const calls = readFileSync(callsLog, 'utf8').trim().split('\n')
   assert.deepEqual(calls, ['list', 'submit', 'close'], 'no redundant pre-close list when host is known live')
+})
+
+test('HTTP API: global credentials CRUD/bulk import, project-deletion survival, and graph attack-chain endpoints', async t => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'redx-http-creds-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const engine = await serveEngine({ root, database: path.join(root, 'engine.db'), autoStart: false, port: 0 })
+  t.after(() => engine.close())
+  const port = (engine.server.address() as { port: number }).port
+  const base = `http://127.0.0.1:${port}`
+
+  const p1 = engine.store.createProject({ mode: 'standard', title: 'Alpha', origin: 'local', goal: 'audit' }).project
+  const g1 = engine.store.projectGraphs(p1.id)[0]
+
+  // Bulk import into global vault (no projectId)
+  const bulkRes = await fetch(`${base}/v2/credentials`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ bulkText: '# comment\nadmin:Admin@2025\nroot:toor\nOnlyPass!\n', source: '预置弱口令' }),
+  })
+  assert.equal(bulkRes.status, 201)
+  const bulkJson = await bulkRes.json() as { count: number; saved: Array<{ id: string }> }
+  assert.equal(bulkJson.count, 3)
+
+  // Task-attributed credential
+  const taskCredRes = await fetch(`${base}/v2/credentials`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      projectId: p1.id,
+      graphId: g1.id,
+      credentials: [{ user: 'ops', secret: 'Ops#99', source: 'config.php', verifiedOn: ['10.0.0.2:22'] }],
+    }),
+  })
+  assert.equal(taskCredRes.status, 201)
+  const taskCredJson = await taskCredRes.json() as { saved: Array<{ id: string }> }
+
+  // PUT /attack-chain & GET /graph returns attackChain + task credentials + globalCredentialCount
+  const putChain = await fetch(`${base}/v2/projects/${p1.id}/attack-chain?graphId=${g1.id}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      hops: [{ hop: 1, target: '$TARGET:8080', method: '弱口令登录', access: 'admin', repro: 'curl "$TARGET:8080/admin"' }],
+      footholds: [{ name: 'ws-1', kind: 'webshell', access: '$TARGET/sh.php', persistent: true }],
+      notes: '内网段待探',
+    }),
+  })
+  assert.equal(putChain.status, 200)
+  const graphRes = await fetch(`${base}/v2/projects/${p1.id}/graph?graphId=${g1.id}`)
+  assert.equal(graphRes.status, 200)
+  const graphJson = await graphRes.json() as {
+    attackChain: { hops: Array<{ target: string }>; footholds: Array<{ name: string }>; notes: string }
+    credentials: Array<{ user: string }>
+    globalCredentialCount: number
+    credentialScope: string
+  }
+  assert.equal(graphJson.attackChain.hops[0].target, '$TARGET:8080')
+  assert.equal(graphJson.attackChain.footholds[0].name, 'ws-1')
+  assert.equal(graphJson.credentials.length, 1)
+  assert.equal(graphJson.credentials[0].user, 'ops')
+  assert.equal(graphJson.globalCredentialCount, 4)
+  assert.equal(graphJson.credentialScope, 'global')
+
+  // Board reusable summary exposes counts per graph
+  const board = engine.legion.board()
+  assert.deepEqual(board.projects.find(pr => pr.id === p1.id)?.reusable[g1.id], { credentials: 1, hops: 1, footholds: 1 })
+
+  // Deleting a project does NOT cascade-delete its harvested credentials from the global vault
+  engine.store.db.prepare('DELETE FROM projects WHERE id=?').run(p1.id)
+  const listAfterDel = await (await fetch(`${base}/v2/credentials`)).json() as {
+    credentials: Array<{ id: string; user: string }>
+    exportText: string
+  }
+  assert.equal(listAfterDel.credentials.length, 4)
+  assert.match(listAfterDel.exportText, /ops:Ops#99/)
+  assert.match(listAfterDel.exportText, /admin:Admin@2025/)
+
+  // DELETE /v2/credentials/:id removes single credential
+  const delRes = await fetch(`${base}/v2/credentials/${taskCredJson.saved[0].id}`, { method: 'DELETE' })
+  assert.equal(delRes.status, 200)
+  const listAfterRemove = await (await fetch(`${base}/v2/credentials`)).json() as { credentials: Array<{ id: string }> }
+  assert.equal(listAfterRemove.credentials.length, 3)
 })

@@ -70,3 +70,125 @@ window.toolsPage = function () {
     label(status){return ({registered:'会话已加载',available:'Schema 已定义',unfinished:'未完成',succeeded:'成功',failed:'失败'})[status]||status},
   };
 };
+window.credentialsPage = function () {
+  return {
+    items: [], projects: [], scope: 'global', exportText: '',
+    query: '', kind: '', projectFilter: '', onlyVerified: false,
+    revealAll: false, revealed: {}, copiedId: '',
+    loading: false, saving: false, error: '', notice: '', active: false,
+    addMode: 'single',
+    form: { kind: 'password', user: '', secret: '', source: '', verifiedOn: '' },
+    bulk: { kind: 'password', source: '', text: '' },
+    kindLabel(k) { return ({ password: '密码', key: '私钥', token: 'Token' })[k] || k; },
+    scopeLabel(s) { return ({ global: '全局共享', project: '项目共享', task: '单题隔离' })[s] || s; },
+    get stats() {
+      return [
+        { key: 'all', label: '全部凭据', count: this.items.length, tone: '', active: !this.kind && !this.onlyVerified },
+        { key: 'password', label: '明文密码', count: this.items.filter(c => c.kind === 'password').length, tone: 'cyan', active: this.kind === 'password' && !this.onlyVerified },
+        { key: 'key', label: 'SSH 私钥', count: this.items.filter(c => c.kind === 'key').length, tone: 'violet', active: this.kind === 'key' && !this.onlyVerified },
+        { key: 'verified', label: '已验证命中', count: this.items.filter(c => (c.verifiedOn || []).length > 0).length, tone: 'green', active: this.onlyVerified },
+      ];
+    },
+    selectStat(key) {
+      if (key === 'all') { this.kind = ''; this.onlyVerified = false; }
+      else if (key === 'verified') { this.onlyVerified = !this.onlyVerified; }
+      else { this.onlyVerified = false; this.kind = this.kind === key ? '' : key; }
+    },
+    get filtered() {
+      const q = this.query.trim().toLowerCase();
+      return this.items.filter(c =>
+        (!this.kind || c.kind === this.kind) &&
+        (!this.onlyVerified || (c.verifiedOn || []).length > 0) &&
+        (!this.projectFilter || (this.projectFilter === '__global__' ? !c.projectId : c.projectId === this.projectFilter)) &&
+        (!q || [c.user, c.source, c.taskKey, c.projectTitle, ...(c.verifiedOn || []), ...(c.triedTargets || [])].join(' ').toLowerCase().includes(q))
+      );
+    },
+    isRevealed(id) { return this.revealAll || !!this.revealed[id]; },
+    toggleReveal(id) { this.revealed[id] = !this.revealed[id]; },
+    maskedSecret(item) { return item.kind === 'key' ? `KEY · ${item.secret.length} chars` : '••••••••'; },
+    async copyValue(text, key) {
+      try {
+        await navigator.clipboard.writeText(text);
+        this.copiedId = key;
+        setTimeout(() => { if (this.copiedId === key) this.copiedId = ''; }, 1500);
+      } catch {
+        this.error = '复制到剪贴板失败';
+      }
+    },
+    exportCreds() {
+      const rows = [...new Set(this.filtered.filter(c => c.kind !== 'key').map(c => c.user ? `${c.user}:${c.secret}` : c.secret))];
+      const content = rows.length ? rows.join('\n') + '\n' : this.exportText;
+      if (!content) { this.notice = '当前筛选结果没有可导出的非 Key 凭据'; return; }
+      const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url; link.download = 'redx-creds.txt'; link.click();
+      URL.revokeObjectURL(url);
+    },
+    openAdd() {
+      this.error = ''; this.notice = '';
+      this.form = { kind: 'password', user: '', secret: '', source: '', verifiedOn: '' };
+      this.bulk = { kind: 'password', source: '', text: '' };
+      this.$refs.credDialog.showModal();
+    },
+    async submitAdd() {
+      if (this.saving) return;
+      this.saving = true; this.error = '';
+      try {
+        let payload;
+        if (this.addMode === 'bulk') {
+          if (!this.bulk.text.trim()) throw new Error('请输入至少一条凭据');
+          payload = { bulkText: this.bulk.text, kind: this.bulk.kind, source: this.bulk.source.trim() || '手动批量导入' };
+        } else {
+          if (!this.form.secret.trim()) throw new Error('请输入密码 / 私钥 / Token');
+          const verifiedOn = this.form.verifiedOn.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
+          payload = {
+            credentials: [{
+              user: this.form.user.trim(),
+              secret: this.form.secret,
+              kind: this.form.kind,
+              source: this.form.source.trim() || '手动录入',
+              ...(verifiedOn.length ? { verifiedOn } : {}),
+            }],
+          };
+        }
+        const res = await capabilityRequest('POST', '/v2/credentials', payload);
+        this.$refs.credDialog.close();
+        this.notice = `已保存 ${res.count} 条凭据，新启动与运行中 Worker 将自动同步至 $DSH_CREDS_FILE`;
+        await this.load();
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.saving = false;
+      }
+    },
+    async remove(item) {
+      this.error = ''; this.notice = '';
+      try {
+        await capabilityRequest('DELETE', '/v2/credentials/' + encodeURIComponent(item.id));
+        this.items = this.items.filter(c => c.id !== item.id);
+        this.notice = `已删除凭据 ${item.user ? item.user + ':…' : item.id}`;
+      } catch (e) {
+        this.error = e.message;
+      }
+    },
+    openSourceGraph(item) {
+      if (!item.projectId) return;
+      location.hash = '#/projects/' + item.projectId + (item.graphId ? '/graphs/' + item.graphId : '/commander');
+    },
+    async setActive(active) { if (active === this.active) return; this.active = active; if (active) await this.load(); },
+    async load() {
+      this.loading = true; this.error = '';
+      try {
+        const data = await capabilityRequest('GET', '/v2/credentials');
+        this.items = data.credentials || [];
+        this.projects = data.projects || [];
+        this.scope = data.scope || 'global';
+        this.exportText = data.exportText || '';
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+  };
+};

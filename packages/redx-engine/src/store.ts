@@ -13,7 +13,7 @@ import { EventEmitter } from 'node:events'
 import { promisify } from 'node:util'
 import { CONTEXT_FACT_SQL, INERT_SCAN_CREATOR, PLANNER_IGNORED_EVENT_SQL, factTitle, nodeContent } from './graph-content.ts'
 import { assertSurfaceStatus, normalizeSurfaceHandle, surfacePrefix } from './surface.ts'
-import { mergeAttackChain, normalizeCredentialInput, resolveCredentialScope, type AttackChainCard, type CredentialInput, type CredentialScope, type TaskCredential } from './reusable-state.ts'
+import { mergeAttackChain, normalizeCredentialInput, resolveCredentialScope, type AttackChainCard, type CredentialInput, type CredentialKind, type CredentialScope, type TaskCredential } from './reusable-state.ts'
 import { cacheHitRate } from './token-usage.ts'
 import { activeEvidence, DEFAULT_TACTICS, HttpError, integer, now, requiredText, isScopeId } from './types.ts'
 import type { Activity, Evidence, Fact, Finding, Goal, Graph, GraphEvent, GraphNode, Input, Json, LegionAssignment, Project, ProjectGraph, Run, Step, Worker, GraphPlanner, TaskAssignment, EngineConfig, Tactics, SurfaceEdge, SurfaceGraph, SurfaceMarkInput, SurfaceNode, SurfaceReadFilter, SurfaceStatus, SurfaceUpsertResult } from './types.ts'
@@ -96,7 +96,7 @@ export class Store {
       if (this.writable(projectId).mode !== 'benchmark') throw new HttpError(409, 'Standard has exactly one main Graph')
       requiredText(input.taskKey, 'taskKey')
       if (this.projectGraphs(projectId).some(g => g.taskKey === input.taskKey)) throw new HttpError(409, 'taskKey already has a Graph')
-      const id = 'graph-' + randomUUID(), createdAt = now()
+      const id = this.next('__global__', 'graph', 'graph-'), createdAt = now()
       const graph: ProjectGraph = {id, projectId, type:'benchmark_task', taskKey:input.taskKey, title:requiredText(input.title,'title'), status:'active', originId:'origin-'+id, goalId:'goal-'+id, createdAt, updatedAt:createdAt, revision:0, factSeq:0, evidenceSeq:0, hintSeq:0, endedSeq:0}
       this.db.prepare('INSERT INTO project_graphs VALUES (?,?,?)').run(id, projectId, JSON.stringify(graph))
       this.saveNode({id:graph.originId, graphId:id, projectId, kind:'fact', title:factTitle(input.origin), description:requiredText(input.origin,'origin'), creator:'commander', createdAt, stepId:null, evidence:[]})
@@ -297,23 +297,23 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_cold_digests_graph
         ON cold_digests(project_id, graph_id, created_at);
-      CREATE TABLE IF NOT EXISTS task_credentials (
-        project_id    TEXT    NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        graph_id      TEXT    NOT NULL,
-        task_key      TEXT    NOT NULL,
-        id            TEXT    NOT NULL,
-        username      TEXT    NOT NULL,
-        secret        TEXT    NOT NULL,
-        kind          TEXT    NOT NULL DEFAULT 'password' CHECK (kind IN ('password', 'key', 'token')),
-        source        TEXT    NOT NULL DEFAULT '',
-        verified_on   TEXT    NOT NULL DEFAULT '[]',
-        tried_targets TEXT    NOT NULL DEFAULT '[]',
-        created_at    INTEGER NOT NULL,
-        updated_at    INTEGER NOT NULL,
-        PRIMARY KEY (project_id, task_key, username, secret)
+      CREATE TABLE IF NOT EXISTS global_credentials (
+        id             TEXT    PRIMARY KEY,
+        project_id     TEXT    NOT NULL DEFAULT '',
+        graph_id       TEXT    NOT NULL DEFAULT '',
+        task_key       TEXT    NOT NULL DEFAULT '',
+        username       TEXT    NOT NULL DEFAULT '',
+        secret         TEXT    NOT NULL,
+        kind           TEXT    NOT NULL DEFAULT 'password' CHECK (kind IN ('password', 'key', 'token')),
+        source         TEXT    NOT NULL DEFAULT '',
+        verified_on    TEXT    NOT NULL DEFAULT '[]',
+        tried_by_scope TEXT    NOT NULL DEFAULT '{}',
+        created_at     INTEGER NOT NULL,
+        updated_at     INTEGER NOT NULL,
+        UNIQUE (username, secret)
       );
-      CREATE INDEX IF NOT EXISTS idx_task_credentials_project
-        ON task_credentials(project_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_global_credentials_updated
+        ON global_credentials(updated_at DESC);
       CREATE TABLE IF NOT EXISTS attack_chains (
         project_id  TEXT    NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         graph_id    TEXT    NOT NULL,
@@ -327,8 +327,9 @@ export class Store {
     // Only disposable duplicate indexes are retired; raw audit and Run events stay intact.
     this.db.exec('DROP TABLE IF EXISTS trace_fts; DROP TABLE IF EXISTS trace_audit_fts; DROP TABLE IF EXISTS trace_cursors; DROP TABLE IF EXISTS jev_evaluations; DROP TABLE IF EXISTS attempt_ledger; DROP TABLE IF EXISTS channel_versions')
     // Counters of deleted projects would otherwise linger forever and are never read again.
-    this.db.prepare('DELETE FROM counters WHERE scope NOT IN (SELECT id FROM projects)').run()
+    this.db.prepare("DELETE FROM counters WHERE scope NOT IN (SELECT id FROM projects) AND scope <> '__global__'").run()
     this.migrateProjectGraphs()
+    this.migrateTaskCredentials()
     if(!this.db.prepare('PRAGMA table_xinfo(audit_events)').all().some(c=>c.name==='kind'))this.db.exec("ALTER TABLE audit_events ADD COLUMN kind TEXT GENERATED ALWAYS AS (json_extract(data,'$.kind')) VIRTUAL")
     if (this.db.prepare('PRAGMA index_info(audit_events_run)').all().map(column => column.name).join(',') !== 'run_id,id,kind') this.db.exec('DROP INDEX IF EXISTS audit_events_run')
     this.db.exec("CREATE INDEX IF NOT EXISTS audit_events_run ON audit_events(run_id,id,kind); DROP INDEX IF EXISTS audit_events_tool_calls; CREATE INDEX IF NOT EXISTS audit_events_activity ON audit_events(run_id,id) WHERE kind IN ('tool.started','tool.completed','command.completed')")
@@ -539,7 +540,7 @@ export class Store {
     for (const entry of surfaces) queueMicrotask(() => this.changes.emit('surface.updated', entry))
     return result!
   }
-  private next(scope: string, kind: string, prefix: string) {
+  next(scope: string, kind: string, prefix: string) {
     const row = this.stmt(`INSERT INTO counters VALUES (?,?,1) ON CONFLICT(scope,kind)
       DO UPDATE SET value=value+1 RETURNING value`).get(scope, kind) as { value: number }
     return prefix + String(row.value).padStart(3, '0')
@@ -787,7 +788,7 @@ export class Store {
       this.hintWritable(projectId)
       graphId ??= this.project(projectId).mode==='standard'?this.projectGraphs(projectId)[0].id:undefined
       const hint=graphId?this.forGraph(projectId,graphId).addInput(projectId,'hint',content,creator):null
-      const message={id:'msg-'+randomUUID(),projectId,graphId:graphId??null,sender:creator,receiver:'commander',type:'MESSAGE',attachments,content:JSON.stringify({source:'user',creator,graphId:graphId??null,hintId:hint?.id??null,content:requiredText(content,'content')}),status:'pending',createdAt:now()}
+      const message={id:this.next('__global__','msg','msg-'),projectId,graphId:graphId??null,sender:creator,receiver:'commander',type:'MESSAGE',attachments,content:JSON.stringify({source:'user',creator,graphId:graphId??null,hintId:hint?.id??null,content:requiredText(content,'content')}),status:'pending',createdAt:now()}
       this.event(projectId,'legion.instruction',null,{messageId:message.id})
       const eventId=Number(this.db.prepare('SELECT MAX(id) AS id FROM events WHERE project_id=?').get(projectId)!.id)
       this.db.prepare('INSERT INTO legion_messages VALUES (?,?,?,?,?,?)').run(message.id,projectId,message.sender,message.receiver,JSON.stringify({...message,eventId}),message.createdAt)
@@ -1141,39 +1142,82 @@ export class Store {
     }
     return { nodes, edges }
   }
-  upsertCredentials(projectId: string, items: CredentialInput[], options?: { graphId?: string; taskKey?: string }): { saved: TaskCredential[]; count: number } {
+  private migrateTaskCredentials() {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_credentials'").get()) return
+    this.transaction(() => {
+      const rows = this.db.prepare('SELECT project_id,graph_id,task_key,id,username,secret,kind,source,verified_on,tried_targets,created_at,updated_at FROM task_credentials ORDER BY updated_at ASC').all() as Array<Record<string, unknown>>
+      const insert = this.db.prepare(`INSERT INTO global_credentials(id,project_id,graph_id,task_key,username,secret,kind,source,verified_on,tried_by_scope,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(username,secret) DO NOTHING`)
+      for (const r of rows) {
+        const projectId = String(r.project_id ?? ''), taskKey = String(r.task_key ?? '')
+        const scopeKey = projectId ? (taskKey ? `${projectId}:${taskKey}` : projectId) : 'global'
+        const tried = JSON.parse(String(r.tried_targets ?? '[]')) as string[]
+        const triedByScope = tried.length ? JSON.stringify({ [scopeKey]: tried }) : '{}'
+        const id = `cred_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+        insert.run(id, projectId, String(r.graph_id ?? ''), taskKey, String(r.username ?? ''), String(r.secret), String(r.kind ?? 'password'), String(r.source ?? ''), String(r.verified_on ?? '[]'), triedByScope, Number(r.created_at), Number(r.updated_at))
+      }
+      this.db.exec('DROP TABLE task_credentials')
+    })
+  }
+  upsertGlobalCredentials(items: CredentialInput[], options?: { projectId?: string; graphId?: string; taskKey?: string }): { saved: TaskCredential[]; count: number } {
     if (!Array.isArray(items) || !items.length) throw new HttpError(422, 'Provide at least one credential item')
     return this.transaction(() => {
-      this.writable(projectId)
-      const graphId = this.resolveSurfaceGraphId(projectId, options?.graphId)
-      const graph = this.projectGraph(projectId, graphId)
-      const taskKey = options?.taskKey ?? graph.taskKey ?? graphId
+      let projectId = options?.projectId?.trim() ?? ''
+      let graphId = options?.graphId?.trim() ?? ''
+      let taskKey = options?.taskKey?.trim() ?? ''
+      if (projectId) {
+        this.project(projectId)
+        if (!graphId && this.projectGraphs(projectId).length === 1) graphId = this.projectGraphs(projectId)[0].id
+        if (graphId) {
+          const graph = this.projectGraph(projectId, graphId)
+          if (!taskKey) taskKey = graph.taskKey ?? graphId
+        }
+      } else {
+        graphId = ''
+        taskKey = ''
+      }
+      const scopeKey = projectId ? (taskKey ? `${projectId}:${taskKey}` : projectId) : 'global'
       const ts = Date.now()
-      const existingStmt = this.stmt('SELECT id,source,verified_on,tried_targets,created_at FROM task_credentials WHERE project_id=? AND task_key=? AND username=? AND secret=?')
-      const upsertStmt = this.stmt(`INSERT INTO task_credentials(project_id,graph_id,task_key,id,username,secret,kind,source,verified_on,tried_targets,created_at,updated_at)
+      const existingStmt = this.stmt('SELECT id,project_id,graph_id,task_key,source,verified_on,tried_by_scope,created_at FROM global_credentials WHERE username=? AND secret=?')
+      const upsertStmt = this.stmt(`INSERT INTO global_credentials(id,project_id,graph_id,task_key,username,secret,kind,source,verified_on,tried_by_scope,created_at,updated_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(project_id,task_key,username,secret) DO UPDATE SET
+        ON CONFLICT(username,secret) DO UPDATE SET
+          project_id=CASE WHEN global_credentials.project_id='' THEN excluded.project_id ELSE global_credentials.project_id END,
+          graph_id=CASE WHEN global_credentials.graph_id='' THEN excluded.graph_id ELSE global_credentials.graph_id END,
+          task_key=CASE WHEN global_credentials.task_key='' THEN excluded.task_key ELSE global_credentials.task_key END,
           kind=excluded.kind,
-          source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE task_credentials.source END,
+          source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE global_credentials.source END,
           verified_on=excluded.verified_on,
-          tried_targets=excluded.tried_targets,
+          tried_by_scope=excluded.tried_by_scope,
           updated_at=excluded.updated_at`)
       const saved: TaskCredential[] = []
       for (const raw of items) {
         const clean = normalizeCredentialInput(raw)
-        const prev = existingStmt.get(projectId, taskKey, clean.user, clean.secret) as { id: string; source: string; verified_on: string; tried_targets: string[]; created_at: number } | undefined
-        const id = prev ? String(prev.id) : this.next(projectId, 'cred', 'cred_')
-        const prevVerified = prev ? JSON.parse(String(prev.verified_on)) as string[] : []
-        const prevTried = prev ? JSON.parse(String(prev.tried_targets)) as string[] : []
+        const prev = existingStmt.get(clean.user, clean.secret) as { id: string; project_id: string; graph_id: string; task_key: string; source: string; verified_on: string; tried_by_scope: string; created_at: number } | undefined
+        const id = prev ? String(prev.id) : `cred_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+        const prevVerified = prev ? JSON.parse(String(prev.verified_on || '[]')) as string[] : []
+        const prevTriedMap = prev ? JSON.parse(String(prev.tried_by_scope || '{}')) as Record<string, string[]> : {}
         const verifiedOn = [...new Set([...prevVerified, ...clean.verifiedOn])].slice(0, 32)
-        const triedTargets = [...new Set([...prevTried, ...clean.triedTargets])].slice(0, 32)
+        const scopedTried = [...new Set([...(prevTriedMap[scopeKey] ?? []), ...clean.triedTargets])].slice(0, 32)
+        if (scopedTried.length) prevTriedMap[scopeKey] = scopedTried
         const createdAt = prev ? Number(prev.created_at) : ts
         const source = clean.source || (prev ? String(prev.source) : '')
-        upsertStmt.run(projectId, graphId, taskKey, id, clean.user, clean.secret, clean.kind, source, JSON.stringify(verifiedOn), JSON.stringify(triedTargets), createdAt, ts)
-        saved.push({ id, taskKey, graphId, user: clean.user, secret: clean.secret, kind: clean.kind, source, verifiedOn, triedTargets, createdAt, updatedAt: ts })
+        const effProjectId = prev?.project_id || projectId
+        const effGraphId = prev?.graph_id || graphId
+        const effTaskKey = prev?.task_key || taskKey
+        upsertStmt.run(id, effProjectId, effGraphId, effTaskKey, clean.user, clean.secret, clean.kind, source, JSON.stringify(verifiedOn), JSON.stringify(prevTriedMap), createdAt, ts)
+        saved.push({ id, projectId: effProjectId, taskKey: effTaskKey, graphId: effGraphId, user: clean.user, secret: clean.secret, kind: clean.kind, source, verifiedOn, triedTargets: scopedTried, createdAt, updatedAt: ts })
       }
       return { saved, count: saved.length }
     })
+  }
+  upsertCredentials(projectId: string, items: CredentialInput[], options?: { graphId?: string; taskKey?: string }): { saved: TaskCredential[]; count: number } {
+    this.writable(projectId)
+    const graphId = this.resolveSurfaceGraphId(projectId, options?.graphId)
+    const graph = this.projectGraph(projectId, graphId)
+    const taskKey = options?.taskKey ?? graph.taskKey ?? graphId
+    return this.upsertGlobalCredentials(items, { projectId, graphId, taskKey })
   }
   listCredentials(projectId: string, options?: { graphId?: string; taskKey?: string; scope?: CredentialScope }): TaskCredential[] {
     const project = this.project(projectId)
@@ -1181,31 +1225,82 @@ export class Store {
     const resolvedGraphId = options?.graphId ?? this.graphScope
     const taskKey = options?.taskKey ?? (resolvedGraphId ? this.projectGraph(projectId, resolvedGraphId).taskKey ?? resolvedGraphId : undefined)
     if (scope === 'task' && !taskKey) return []
+    const scopeKey = taskKey ? `${projectId}:${taskKey}` : projectId
     const rows = scope === 'task'
-      ? this.stmt('SELECT * FROM task_credentials WHERE project_id=? AND task_key=? ORDER BY (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey!)
-      : this.stmt('SELECT * FROM task_credentials WHERE project_id=? ORDER BY (task_key=?) DESC, (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey ?? '')
-    const dedup = new Set<string>()
-    const result: TaskCredential[] = []
-    for (const row of rows as Array<Record<string, unknown>>) {
-      const user = String(row.username), secret = String(row.secret)
-      const key = `${user}\0${secret}`
-      if (dedup.has(key)) continue
-      dedup.add(key)
-      result.push({
+      ? this.stmt('SELECT * FROM global_credentials WHERE project_id=? AND task_key=? ORDER BY (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey!)
+      : scope === 'project'
+        ? this.stmt('SELECT * FROM global_credentials WHERE project_id=? ORDER BY (task_key=?) DESC, (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey ?? '')
+        : this.stmt('SELECT * FROM global_credentials ORDER BY (project_id=? AND task_key=?) DESC, (project_id=?) DESC, (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey ?? '', projectId)
+    return (rows as Array<Record<string, unknown>>).map(row => {
+      const triedMap = JSON.parse(String(row.tried_by_scope ?? '{}')) as Record<string, string[]>
+      return {
         id: String(row.id),
-        taskKey: String(row.task_key),
-        graphId: String(row.graph_id),
-        user,
-        secret,
+        projectId: String(row.project_id ?? ''),
+        taskKey: String(row.task_key ?? ''),
+        graphId: String(row.graph_id ?? ''),
+        user: String(row.username ?? ''),
+        secret: String(row.secret),
         kind: String(row.kind) as TaskCredential['kind'],
         source: String(row.source ?? ''),
         verifiedOn: JSON.parse(String(row.verified_on ?? '[]')),
-        triedTargets: JSON.parse(String(row.tried_targets ?? '[]')),
+        triedTargets: triedMap[scopeKey] ?? [],
+        createdAt: Number(row.created_at),
+        updatedAt: Number(row.updated_at),
+      }
+    })
+  }
+  listGlobalCredentials(filters?: { projectId?: string; kind?: CredentialKind; q?: string }): Array<TaskCredential & { projectTitle: string }> {
+    const projectTitles = new Map(this.projects().map(p => [p.id, p.title]))
+    const rows = this.stmt('SELECT * FROM global_credentials ORDER BY (json_array_length(verified_on)>0) DESC, updated_at DESC').all() as Array<Record<string, unknown>>
+    const q = filters?.q?.trim().toLowerCase() ?? ''
+    const out: Array<TaskCredential & { projectTitle: string }> = []
+    for (const row of rows) {
+      const projectId = String(row.project_id ?? '')
+      const kind = String(row.kind) as CredentialKind
+      if (filters?.projectId !== undefined && filters.projectId !== '' && projectId !== filters.projectId) continue
+      if (filters?.kind && kind !== filters.kind) continue
+      const user = String(row.username ?? ''), secret = String(row.secret), source = String(row.source ?? ''), taskKey = String(row.task_key ?? '')
+      const verifiedOn = JSON.parse(String(row.verified_on ?? '[]')) as string[]
+      const triedMap = JSON.parse(String(row.tried_by_scope ?? '{}')) as Record<string, string[]>
+      const triedTargets = [...new Set(Object.values(triedMap).flat())]
+      const projectTitle = projectId ? (projectTitles.get(projectId) ?? projectId) : '全局录入'
+      if (q && ![user, source, taskKey, projectTitle, ...verifiedOn, ...triedTargets].join(' ').toLowerCase().includes(q)) continue
+      out.push({
+        id: String(row.id),
+        projectId,
+        projectTitle,
+        taskKey,
+        graphId: String(row.graph_id ?? ''),
+        user,
+        secret,
+        kind,
+        source,
+        verifiedOn,
+        triedTargets,
         createdAt: Number(row.created_at),
         updatedAt: Number(row.updated_at),
       })
     }
-    return result
+    return out
+  }
+  deleteCredential(id: string): { deleted: true; id: string } {
+    const res = this.stmt('DELETE FROM global_credentials WHERE id=?').run(id)
+    if (!res.changes) throw new HttpError(404, 'Credential not found')
+    return { deleted: true, id }
+  }
+  graphReusableSummary(projectId: string): Record<string, { credentials: number; hops: number; footholds: number }> {
+    const summary: Record<string, { credentials: number; hops: number; footholds: number }> = {}
+    for (const row of this.stmt("SELECT graph_id, COUNT(*) AS n FROM global_credentials WHERE project_id=? AND graph_id<>'' GROUP BY graph_id").all(projectId) as Array<{ graph_id: string; n: number }>) {
+      summary[row.graph_id] = { credentials: Number(row.n), hops: 0, footholds: 0 }
+    }
+    for (const row of this.stmt('SELECT graph_id, data FROM attack_chains WHERE project_id=?').all(projectId) as Array<{ graph_id: string; data: string }>) {
+      const card = JSON.parse(row.data) as AttackChainCard
+      const cur = summary[row.graph_id] ?? { credentials: 0, hops: 0, footholds: 0 }
+      cur.hops = card.hops.length
+      cur.footholds = card.footholds.length
+      summary[row.graph_id] = cur
+    }
+    return summary
   }
   getAttackChain(projectId: string, graphId?: string): AttackChainCard | null {
     this.project(projectId)
@@ -1213,12 +1308,16 @@ export class Store {
     const row = this.stmt('SELECT data FROM attack_chains WHERE project_id=? AND graph_id=?').get(projectId, resolved) as { data: string } | undefined
     return row ? JSON.parse(String(row.data)) as AttackChainCard : null
   }
-  upsertAttackChain(projectId: string, patch: Partial<AttackChainCard>, options?: { graphId?: string }): AttackChainCard {
+  upsertAttackChain(projectId: string, patch: Partial<AttackChainCard>, options?: { graphId?: string; replace?: boolean }): AttackChainCard {
     return this.transaction(() => {
       this.writable(projectId)
       const resolved = this.resolveSurfaceGraphId(projectId, options?.graphId)
-      const existing = this.getAttackChain(projectId, resolved)
+      const existing = options?.replace ? null : this.getAttackChain(projectId, resolved)
       const next = mergeAttackChain(existing, patch)
+      if (!next.hops.length && !next.footholds.length && !next.notes) {
+        this.stmt('DELETE FROM attack_chains WHERE project_id=? AND graph_id=?').run(projectId, resolved)
+        return next
+      }
       this.stmt('INSERT INTO attack_chains(project_id,graph_id,data,updated_at) VALUES (?,?,?,?) ON CONFLICT(project_id,graph_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at')
         .run(projectId, resolved, JSON.stringify(next), Date.now())
       return next
@@ -1614,7 +1713,7 @@ export class Store {
     if(paused&&(paused.worker!==worker.name||paused.backend!==worker.backend||paused.pendingTools.length))throw new HttpError(409,'Planner resume must keep its route and settled tools')
     const previous=this.forGraph(id,graph.id).runs(id,{activity:'plan',limit:1})[0]
     const challenge=paused?undefined:this.challengeDue(planner)
-    const run:Run=paused??{...(challenge?{challenge}:{}),id:'run-'+randomUUID(),projectId:id,graphId:graph.id,stepId:null,activity:'plan',worker:worker.name,backend:worker.backend,status:'running',startedAt:now(),endedAt:null,baseRevision:graph.revision,checkpoint:null,pendingTools:[],error:null,inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,...(previous?{predecessorRunId:previous.id}:{}),handoff:planner.handoff}
+    const run:Run=paused??{...(challenge?{challenge}:{}),id:this.next('__global__','run','run-'),projectId:id,graphId:graph.id,stepId:null,activity:'plan',worker:worker.name,backend:worker.backend,status:'running',startedAt:now(),endedAt:null,baseRevision:graph.revision,checkpoint:null,pendingTools:[],error:null,inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,...(previous?{predecessorRunId:previous.id}:{}),handoff:planner.handoff}
     delete run.processedGraphCursor;delete run.failureCode;delete run.cancelReason;delete run.timedOut;run.error=null;run.status='running';run.endedAt=null;planner.status='running';this.savePlanner(planner);this.saveRun(run)
     this.event(id,'planner.started',null,{runId:run.id})
     return run
@@ -1705,7 +1804,7 @@ export class Store {
       if (this.runs(id, {stepId:stepId!,statuses:['running','unknown'],limit:1}).length) throw new HttpError(409, 'Step already has an unsettled execution')
       const capacity = this.planningCapacity(id, this.stepLimit(), step!.graphId ?? undefined)
       if (!paused && capacity.remainingSteps === 0) throw new HttpError(409, 'Graph execution Step limit reached', { code: 'STEP_LIMIT_REACHED', planningCapacity: capacity })
-      const run: Run = paused ?? { id: `run-${randomUUID()}`, projectId: id, stepId, activity, worker: worker.name, backend: worker.backend, status: 'running', startedAt: now(), endedAt: null,
+      const run: Run = paused ?? { id: this.next('__global__', 'run', 'run-'), projectId: id, stepId, activity, worker: worker.name, backend: worker.backend, status: 'running', startedAt: now(), endedAt: null,
         ...(step?.predecessorRunId ? { predecessorRunId: step.predecessorRunId, handoff: step.handoff } : {}),
         baseRevision: p.planningRevision, deliveredGraphCursor: Number(this.db.prepare('SELECT COALESCE(MAX(id),0) AS value FROM events WHERE project_id=?').get(id)?.value ?? 0), checkpoint: null, pendingTools: [], error: null, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
         boundStepVersion: step?.planVersion ?? 1 }

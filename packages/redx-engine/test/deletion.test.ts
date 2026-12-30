@@ -103,7 +103,8 @@ test('project ids reuse the smallest free number and deletion leaves no counter 
     assert.equal(await create(), 'proj_002')
     await remove(third); await remove(first); await remove('proj_002')
     assert.equal(await create(), 'proj_001')
-    assert.equal(counterTotal(), 0)
+    // Per-project counters are fully cleaned; the global monotonic id counter persists by design (never reset, so short ids never collide with live ones).
+    assert.equal(counterTotal() - counterRows('__global__'), 0)
   } finally { await engine.close(); rmSync(root, { recursive: true, force: true }) }
 })
 

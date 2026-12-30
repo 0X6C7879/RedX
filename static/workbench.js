@@ -80,7 +80,15 @@ window.redxWorkbench = {
     if(role==='soldier')return 'Soldier · 题目计划';
     return '题目计划';
   },
+  taskReusableText(p,task){
+    const r=task.graph&&p.reusable?.[task.graph.id];if(!r)return '';
+    return [r.hops?`链 ${r.hops} 跳`:'',r.footholds?`立足点 ${r.footholds}`:'',r.credentials?`凭据 ${r.credentials}`:''].filter(Boolean).join(' · ');
+  },
   conversationPlanningTodos:[],
+  conversationAttackChain:null,
+  conversationTaskCredentials:[],
+  conversationGlobalCredentialCount:0,
+  async openGraphHandoff(projectId,graphId){await this.openProject(projectId,graphId);this.sideTab='handoff';this.fgsPanelOpen=true;},
   conversationTodos(){
     if(this.workbench?.project?.mode==='standard')return this.conversationId==='commander'?this.workbench.todos:null;
     return this.workbench?.conversations.some(c=>c.id===this.conversationId&&c.graphId)?this.conversationPlanningTodos:null;
@@ -112,7 +120,7 @@ window.redxWorkbench = {
     return this.displayedWorkers().filter(w=>w.activity!=='plan').map(w=>({id:w.id,title:w.label,runId:w.id,graphId:w.graphId,running:w.status==='running',updatedAt:w.endedAt??w.startedAt}));
   },
   workbenchConversations(){return this.conversationChoices().filter(c=>!this.conversationQuery||c.title.toLowerCase().includes(this.conversationQuery.toLowerCase())).sort((a,b)=>Number(b.running)-Number(a.running)||b.updatedAt.localeCompare(a.updatedAt)||a.id.localeCompare(b.id));},
-  async selectConversation(id){this.conversationId=id;this.conversationUsage=null;this.conversationPlanner=null;this.conversationPlanningTodos=[];this.conversationEvents=[];this.conversationMessages=[];this.conversationGraphEvents=[];this.conversationCursor=0;this.conversationBefore=null;this.conversationEventCursor=0;this.conversationHasMore=false;this.conversationError='';localStorage.setItem('redx-conversation-'+this.legionProjectId,id);await this.loadConversation();},
+  async selectConversation(id){this.conversationId=id;this.conversationUsage=null;this.conversationPlanner=null;this.conversationPlanningTodos=[];this.conversationAttackChain=null;this.conversationTaskCredentials=[];this.conversationGlobalCredentialCount=0;this.conversationEvents=[];this.conversationMessages=[];this.conversationGraphEvents=[];this.conversationCursor=0;this.conversationBefore=null;this.conversationEventCursor=0;this.conversationHasMore=false;this.conversationError='';localStorage.setItem('redx-conversation-'+this.legionProjectId,id);await this.loadConversation();},
   conversationTitle(){return this.conversationId==='chief'?'会话':this.conversationId==='commander'?(this.workbench?.project?.mode==='standard'?'Planner':'Commander'):this.activeConversation()?.title||'Worker';},
   isPlannerConversation(){return this.conversationId==='commander'&&this.workbench?.project?.mode==='standard'},
   activeConversation(){return this.conversationChoices().find(c=>c.id===this.conversationId)},
@@ -164,7 +172,7 @@ window.redxWorkbench = {
         this.conversationEvents=[...new Map([...this.conversationEvents,...events].map(e=>[e.event_uid||e.id,e])).values()];
         this.conversationGraphEvents=[...new Map([...this.conversationGraphEvents,...graphEvents].map(e=>[e.id,e])).values()];
         this.conversationCursor=latest;this.conversationBefore=before;this.conversationHasMore=hasMore;this.conversationEventCursor=eventCursor;
-        this.conversationPlanningTodos=page.todos||[];this.conversationUsage=page.usage||null;this.conversationPlanner=page.taskPlanner||null;this.conversationMessages=page.messages;
+        this.conversationPlanningTodos=page.todos||[];this.conversationAttackChain=page.attackChain||null;this.conversationTaskCredentials=page.taskCredentials||[];this.conversationGlobalCredentialCount=page.globalCredentialCount||0;this.conversationUsage=page.usage||null;this.conversationPlanner=page.taskPlanner||null;this.conversationMessages=page.messages;
       }this.conversationError='';
     }catch(e){if(current())this.conversationError=e.message;}
     finally{if(this.conversationRequest?.nonce===nonce){this.conversationRequest=null;this.conversationLoading=false;}}
