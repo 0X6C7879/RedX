@@ -110,16 +110,16 @@ test('P1/P2: submit_fact enforces the description-length cap and returns compact
   assert.ok(titles.slice(0, 3).includes('无鉴权 /api/config 泄露凭据'), '无鉴权 must stay in positive bucket')
 })
 
-test('P3/S5: plaintext credential store, REDX_CREDENTIAL_SCOPE, and sibling hit harvest (attack-chain tools removed)', async t => {
+test('P3/S5: global plaintext credential dictionary is on-demand, uncapped, minimal-field, and not auto-injected', async t => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'redx-reusable-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const store = new Store(':memory:')
   t.after(() => store.close())
 
-  assert.equal(resolveCredentialScope('benchmark', undefined), 'project', 'benchmark defaults to project scope so re-test Projects do not inherit a prior run verified answers')
+  assert.equal(resolveCredentialScope('benchmark', undefined), 'global')
   assert.equal(resolveCredentialScope('standard', undefined), 'global')
   assert.equal(resolveCredentialScope('benchmark', 'task'), 'task')
-  assert.equal(resolveCredentialScope('benchmark', 'global'), 'global')
+  assert.equal(resolveCredentialScope('benchmark', 'project'), 'project')
 
   const p = store.createProject({ mode: 'benchmark', title: 'bm', origin: 'local', goal: 'verify' }).project
   const g1 = store.createGraph(p.id, { taskKey: 'b-01', title: 'b-01', origin: 't1', goal: 'solve b-01' })
@@ -160,59 +160,46 @@ test('P3/S5: plaintext credential store, REDX_CREDENTIAL_SCOPE, and sibling hit 
   await assert.rejects(recordCred.execute('jwt', { credentials: [{ user: 'a', secret: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abcdefghijklmno' }] }), /JWT/)
   await assert.rejects(recordCred.execute('flag', { credentials: [{ user: 'a', secret: 'flag{test_flag_value}' }] }), /Flag/)
 
-  await recordCred.execute('c1', { credentials: [{ user: 'admin', secret: 'DemoPass@2023', source: 'ssh_par.log', verifiedOn: ['172.18.0.3:22'] }] })
+  await recordCred.execute('c1', { credentials: [{ user: 'admin', secret: 'DemoPass@2023' }] })
 
   // Materialized .redx-creds.txt exists with plaintext user:secret
   assert.equal(readFileSync(path.join(run1.workspaceRoot, CREDS_FILENAME), 'utf8').trim(), 'admin:DemoPass@2023')
 
-  // Benchmark default (project scope) reuses a credential across the tasks of one run but isolates other Projects; explicit task/global scopes still work
+  // Default global scope shares across all tasks, projects, and manual global imports; explicit task/project scopes still narrow
+  store.upsertGlobalCredentials([{ user: '', secret: 'GlobalOnlyPass!' }])
   assert.equal(store.listCredentials(p.id, { graphId: g2.id, taskKey: 'b-02', scope: 'task' }).length, 0)
   assert.equal(store.listCredentials(p.id, { scope: 'task' }).length, 0)
-  assert.equal(store.listCredentials(p.id, { graphId: g2.id, taskKey: 'b-02', scope: 'project' }).length, 1)
-  assert.equal(store.listCredentials(p.id, { graphId: g2.id, taskKey: 'b-02' }).length, 1, 'benchmark default (project) still reuses within the same run across tasks')
+  assert.equal(store.listCredentials(p.id, { graphId: g2.id, taskKey: 'b-02', scope: 'project' }).length, 2, 'project scope includes current project and manual global entries')
+  assert.equal(store.listCredentials(p.id, { graphId: g2.id, taskKey: 'b-02' }).length, 2)
 
-  // Fix ①: a fresh Benchmark re-test Project must NOT inherit this run verified answers under the default scope (the clean-retest footgun)
-  const pRetest = store.createProject({ mode: 'benchmark', title: 'bm-retest', origin: 'local', goal: 'verify' }).project
-  const gRetest = store.createGraph(pRetest.id, { taskKey: 'b-02', title: 'b-02', origin: 't', goal: 'solve b-02' })
-  assert.equal(store.listCredentials(pRetest.id, { graphId: gRetest.id, taskKey: 'b-02' }).length, 0, 'benchmark default must isolate another Project')
-  assert.equal(store.listCredentials(pRetest.id, { graphId: gRetest.id, taskKey: 'b-02', scope: 'global' }).length, 1, 'explicit global can still opt back into cross-Project reuse')
+  const pOther = store.createProject({ mode: 'benchmark', title: 'bm-other', origin: 'local', goal: 'verify' }).project
+  const gOther = store.createGraph(pOther.id, { taskKey: 'b-09', title: 'b-09', origin: 't', goal: 'solve' })
+  assert.equal(store.listCredentials(pOther.id, { graphId: gOther.id, taskKey: 'b-09' }).length, 2, 'default global scope shares across all projects')
 
-  // Cross-project sharing & per-scope triedTargets isolation (10.10.0.2 failure in p1 must NOT leak into p2)
-  store.upsertCredentials(p.id, [{ user: 'admin', secret: 'DemoPass@2023', triedTargets: ['10.10.0.2:22'] }], { graphId: g1.id, taskKey: 'b-01' })
-  const pOther = store.createProject({ mode: 'standard', title: 'other', origin: 'local', goal: 'verify' }).project
-  const gOther = store.projectGraphs(pOther.id)[0]
-  const otherCreds = store.listCredentials(pOther.id, { graphId: gOther.id })
-  assert.equal(otherCreds.length, 1)
-  assert.equal(otherCreds[0].secret, 'DemoPass@2023')
-  assert.deepEqual(otherCreds[0].triedTargets, [], 'triedTargets must stay scoped to its originating task')
-  assert.deepEqual(store.listCredentials(p.id, { graphId: g1.id, taskKey: 'b-01' })[0].triedTargets, ['10.10.0.2:22'])
+  // Seed >50 credentials and verify list_credentials returns ALL of them with only minimal credential fields
+  const extra = Array.from({ length: 60 }, (_, i) => ({ user: `u${i}`, secret: `Pass#${i}` }))
+  store.upsertGlobalCredentials([
+    ...extra,
+    { user: 'root', secret: '-----BEGIN KEY-----abc', kind: 'key' },
+  ])
+  const listed = (await listCreds.execute('list', {})).details as { count: number; credentials: Array<Record<string, unknown>> }
+  assert.equal(listed.count, 63)
+  assert.equal(listed.credentials.length, 63, 'list_credentials must return all credentials without a count cap')
+  const adminEntry = listed.credentials.find(c => c.secret === 'DemoPass@2023')!
+  assert.deepEqual(adminEntry, { user: 'admin', secret: 'DemoPass@2023' })
+  const passOnlyEntry = listed.credentials.find(c => c.secret === 'GlobalOnlyPass!')!
+  assert.deepEqual(passOnlyEntry, { secret: 'GlobalOnlyPass!' })
+  const keyEntry = listed.credentials.find(c => c.secret === '-----BEGIN KEY-----abc')!
+  assert.deepEqual(keyEntry, { user: 'root', secret: '-----BEGIN KEY-----abc', kind: 'key' })
 
-  // Launch context auto-injects credentials, credsFile, and sibling delayed HITs without attackChain
+  // Launch context must NOT auto-inject credentials, globalCredsTotal, or credsFile; still injects sibling delayed HITs
   const ctx = launchContext(store, run1.id) as Record<string, any>
   assert.equal(ctx.attackChain, undefined)
   assert.equal(ctx.environmentReset, undefined, 'normal task without oldTargets gets no environmentReset notice')
-  assert.equal(ctx.credentials[0].secret, 'DemoPass@2023')
-  assert.equal(ctx.credsFile, CREDS_FILENAME)
+  assert.equal(ctx.credentials, undefined, 'credentials must not be auto-injected into launchContext')
+  assert.equal(ctx.globalCredsTotal, undefined)
+  assert.equal(ctx.credsFile, undefined)
   assert.ok(ctx.recentBackgroundHits.some((line: string) => line.includes('admin:DemoPass@2023 OK')))
-
-  // Only key credentials (when no non-key password exists in pool) must NOT advertise credsFile
-  const keyOnlyStore = new Store(':memory:')
-  try {
-    const pk = keyOnlyStore.createProject({ mode: 'benchmark', title: 'key-only', origin: 'local', goal: 'verify' }).project
-    const gk = keyOnlyStore.createGraph(pk.id, { taskKey: 'k-01', title: 'k-01', origin: 't', goal: 'solve' })
-    const sk = keyOnlyStore.forGraph(pk.id, gk.id)
-    const stepk = sk.addStep(pk.id, { role: 'soldier', taskKey: 'k-01', description: 'ssh', sourceIds: [gk.originId] })
-    const runk = keyOnlyStore.claim(pk.id, 'execute', worker, stepk.id)
-    runk.workspaceRoot = path.join(root, pk.id, 'agents', 'k-01', runk.id)
-    mkdirSync(runk.workspaceRoot, { recursive: true })
-    keyOnlyStore.saveRun(runk)
-    keyOnlyStore.upsertCredentials(pk.id, [{ user: 'root', secret: '-----BEGIN KEY-----abc', kind: 'key' }], { graphId: gk.id, taskKey: 'k-01' })
-    const ctxKeyOnly = launchContext(keyOnlyStore, runk.id) as Record<string, any>
-    assert.equal(ctxKeyOnly.credentials.length, 1)
-    assert.equal(ctxKeyOnly.credsFile, undefined)
-  } finally {
-    keyOnlyStore.close()
-  }
 
   // NativePlanGuard allows credential tools across planVersion bumps
   const liveStep1 = s1.node<Step>(p.id, step1.id, 'step')
@@ -246,7 +233,7 @@ test('P3/S5: plaintext credential store, REDX_CREDENTIAL_SCOPE, and sibling hit 
   assert.ok(!hits.some(h => h.includes('HTTP/1.1 200 OK')))
   assert.ok(!hits.some(h => h.includes('status: ok')))
 
-  // plannerContext.overview.facts keeps positive facts visible when >16 facts exist with many negative facts
+  // plannerContext also does NOT auto-inject credentials, and overview.facts keeps positive facts visible
   const g3 = store.createGraph(p.id, { taskKey: 'b-03', title: 'b-03', origin: 't3', goal: 'solve b-03' })
   const s3 = store.forGraph(p.id, g3.id)
   const planner = store.addPlanner(p.id, g3.id, { description: 'plan b-03', sourceIds: [g3.originId] })
@@ -259,6 +246,8 @@ test('P3/S5: plaintext credential store, REDX_CREDENTIAL_SCOPE, and sibling hit 
   }
   const planRun = s3.claim(p.id, 'plan', worker)
   const pCtx = plannerContext(store, planRun, 2, false) as any
+  assert.equal(pCtx.credentials, undefined, 'credentials must not be auto-injected into plannerContext')
+  assert.equal(pCtx.globalCredsTotal, undefined)
   const pTitles = pCtx.plannerRound.overview.facts.items.map((f: any) => f.title)
   assert.ok(pTitles.includes('管理员面板 /admin 弱口令成功'), 'planner overview must keep positive fact ahead of 18 newer negative facts')
   assert.equal(pCtx.plannerRound.overview.facts.negativeFactCount, 18)
@@ -534,7 +523,7 @@ test('HTTP API: global credentials CRUD/bulk import, project-deletion survival, 
   const bulkRes = await fetch(`${base}/v2/credentials`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ bulkText: '# comment\nadmin:Admin@2025\nroot:toor\nOnlyPass!\n', source: '预置弱口令' }),
+    body: JSON.stringify({ bulkText: '# comment\nadmin:Admin@2025\nroot:toor\nOnlyPass!\n' }),
   })
   assert.equal(bulkRes.status, 201)
   const bulkJson = await bulkRes.json() as { count: number; saved: Array<{ id: string }> }
@@ -547,7 +536,7 @@ test('HTTP API: global credentials CRUD/bulk import, project-deletion survival, 
     body: JSON.stringify({
       projectId: p1.id,
       graphId: g1.id,
-      credentials: [{ user: 'ops', secret: 'Ops#99', source: 'config.php', verifiedOn: ['10.0.0.2:22'] }],
+      credentials: [{ user: 'ops', secret: 'Ops#99' }],
     }),
   })
   assert.equal(taskCredRes.status, 201)
@@ -734,21 +723,21 @@ test('Postmortem v2 §3/§4: credential hygiene, .redx-creds.txt priority layeri
   )
   assert.doesNotThrow(() => normalizeCredentialInput({ user: 'admin', secret: 'P@ssword' }))
 
-  // .redx-creds.txt ordering: current-task verified -> current-task unverified -> cross-task verified; cross-task unverified excluded
+  // .redx-creds.txt includes ALL non-key credentials (global, cross-task, and current-task) without dropping any
   const now = Date.now()
   const creds = [
-    { id: '1', projectId: 'p-other', taskKey: 't-other', graphId: 'g0', user: 'noise', secret: 'CrossUnverified1', kind: 'password' as const, source: '', verifiedOn: [], triedTargets: [], createdAt: now, updatedAt: now },
-    { id: '2', projectId: 'p-other', taskKey: 't-other', graphId: 'g0', user: 'cross', secret: 'CrossVerified1', kind: 'password' as const, source: '', verifiedOn: ['10.0.0.1:22'], triedTargets: [], createdAt: now, updatedAt: now },
-    { id: '3', projectId: 'p1', taskKey: 'b-02', graphId: 'g1', user: 'cur_u', secret: 'CurUnverified1', kind: 'password' as const, source: '', verifiedOn: [], triedTargets: [], createdAt: now, updatedAt: now },
-    { id: '4', projectId: 'p1', taskKey: 'b-02', graphId: 'g1', user: 'cur_v', secret: 'CurVerified1', kind: 'password' as const, source: '', verifiedOn: ['172.20.0.3:80'], triedTargets: [], createdAt: now, updatedAt: now },
+    { id: '1', projectId: 'p1', taskKey: 'b-02', graphId: 'g1', user: 'cur', secret: 'CurPass1', kind: 'password' as const, createdAt: now, updatedAt: now },
+    { id: '2', projectId: 'p-other', taskKey: 't-other', graphId: 'g0', user: 'cross', secret: 'CrossPass1', kind: 'password' as const, createdAt: now, updatedAt: now },
+    { id: '3', projectId: '', taskKey: '', graphId: '', user: '', secret: 'GlobalOnly1', kind: 'password' as const, createdAt: now, updatedAt: now },
+    { id: '4', projectId: '', taskKey: '', graphId: '', user: 'root', secret: '-----BEGIN KEY-----x', kind: 'key' as const, createdAt: now, updatedAt: now },
   ]
-  const content = formatCredentialsFileContent(creds, { projectId: 'p1', taskKey: 'b-02' })
+  const content = formatCredentialsFileContent(creds)
   assert.deepEqual(content.trim().split('\n'), [
-    'cur_v:CurVerified1',
-    'cur_u:CurUnverified1',
-    'cross:CrossVerified1',
+    'cur:CurPass1',
+    'cross:CrossPass1',
+    'GlobalOnly1',
   ])
-  const written = writeCredentialsFile(root, creds, { projectId: 'p1', taskKey: 'b-02' })
+  const written = writeCredentialsFile(root, creds)
   assert.equal(readFileSync(written!, 'utf8'), content)
 
   // enterprise-weak-passwords.txt removes single-challenge hardcoded entries while keeping generic weak passwords
@@ -766,7 +755,7 @@ test('Postmortem v2 §3/§4: credential hygiene, .redx-creds.txt priority layeri
   assert.match(general, /不替执行者设人为尝试次数限额/)
   assert.doesNotMatch(soldier, /≤50|≤300/)
   assert.match(soldier, /run_in_background:true/)
-  assert.match(soldier, /严禁前台阻塞等待/)
+  assert.match(soldier, /严禁本机前台阻塞等待/)
   assert.match(soldier, /<available_skills>/)
   // Role prompts must NOT hardcode skill catalogs, tactical heuristics, or stale global-scope claims
   for (const prompt of [commander, general, soldier]) {
@@ -780,14 +769,15 @@ test('Postmortem v2 §3/§4: credential hygiene, .redx-creds.txt priority layeri
   assert.match(spray, /不设人为条数上限|不限条数/)
   assert.match(spray, /rockyou/)
   assert.match(spray, /scope\/origin/)
-  assert.match(spray, /严禁据此从 SSH 等其他服务剔除/)
+  assert.match(spray, /不要据此从 SSH 等其他服务剔除/)
   assert.doesNotMatch(spray, /命令注入类参数/, 'web command-injection rules must not be misplaced inside credential-spray')
   assert.match(skillText('surface-scan'), /不重扫已确证/)
-  assert.match(skillText('foothold-loot'), /record_credential/)
+  assert.match(skillText('foothold-loot'), /fgs_publish\(action=credential\)/)
   assert.match(skillText('source-web-audit'), /入口到 Sink 前向追踪/)
   assert.match(skillText('source-web-audit'), /不做草率否定/)
   assert.match(skillText('network-tunnel'), /run_in_background:true/)
-  assert.match(skillText('network-tunnel'), /submit_fact/)
-  assert.doesNotMatch(skillText('network-tunnel'), /update_attack_chain/)
-  assert.doesNotMatch(skillText('foothold-loot'), /update_attack_chain/)
+  assert.match(skillText('network-tunnel'), /fgs_publish\(action=fact\)/)
+  // Skill examples and helper scripts must not hardcode a single challenge's answer keywords.
+  assert.doesNotMatch(skillText('credential-spray'), /weaver|deeptech/i)
+  assert.doesNotMatch(readFileSync(path.resolve(import.meta.dirname, '../../../skills/credential-spray/scripts/gen_candidates.py'), 'utf8'), /weaver|deeptech/i)
 })

@@ -42,3 +42,4 @@ packages/redx-engine/src/native/build.sha256
 
 datas
 workspaces
+tools/bin

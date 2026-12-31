@@ -19,7 +19,7 @@ import { formatCredentialsFileContent, harvestWorkspaceHits, writeCredentialsFil
 import { BENCHMARK_HIDDEN_PLUGINS, verbTools, verbToolAvailable, resourceTools, projectRemotePrerequisites, remoteToolPrereqSatisfied } from '../src/capability-verbs.ts'
 import { PluginManager, registerPluginRoutes } from '../../redx-dsh/lib/plugins.js'
 import { load, repoRoot } from '../../redx-dsh/lib/loader.js'
-import { mountExecutionTools } from '../../redx-dsh/lib/execution-tools.js'
+import { mountCommanderShell, mountExecutionTools } from '../../redx-dsh/lib/execution-tools.js'
 import { activateAgent, resolveReasoningEffort } from '../../redx-dsh/lib/agent.js'
 import { state } from '../../redx-dsh/lib/state.js'
 import { apply as applyDomain, applyCommonEnv, mcpSignature } from '../../redx-dsh/lib/domain.js'
@@ -225,8 +225,8 @@ export async function apply(ctx, options) {
     await mountSystemLogs(ctx, engine)
     await mountToolSettings(ctx, engine)
     closeGlobalChat = mountGlobalChat(ctx,engine,refresh)
-    // The Commander reads task files/platform scripts only; never inject offensive asset catalogs (wordlists/payloads/tunnel binaries).
-    engine.mountCommanderShell = (scoped, cwd) => mountExecutionTools(scoped, { task: { type: executorRole('benchmark') }, cwd, sessionRoot: runtime.sessionRoot, skillsDir: runtime.skillsDir })
+    // The Commander reads task files/platform scripts only; never mount write/edit, execution skills, or offensive asset catalogs.
+    engine.mountCommanderShell = (scoped, cwd) => mountCommanderShell(scoped, { cwd })
     commanderController = createCommanderController(ctx, engine,mode=>!!state()?.presets.has(coordinatorRole(mode??'benchmark')))
     engine.commanderController=commanderController
     engine.deletion.stopRuntime=async id=>{await engine.chats.stopProject?.(id);await commanderController.stop(id);await engine.scheduler.stopProject(id)}
@@ -306,10 +306,9 @@ export async function apply(ctx, options) {
       let lastHasC2Listener = !reporting && !planning ? c2ListenerReady() : false
       if (!reporting && !planning) {
         const resolvedTaskKey = step?.taskKey ?? (run.graphId ? store.projectGraph(run.projectId, run.graphId).taskKey ?? run.graphId : undefined)
-        const credScope = { projectId: run.projectId, taskKey: resolvedTaskKey }
         const creds = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: resolvedTaskKey }) : []
-        let lastCredsContent = formatCredentialsFileContent(creds, credScope)
-        let lastCredsFile = lastCredsContent ? writeCredentialsFile(cwd, creds, credScope) : null
+        let lastCredsContent = formatCredentialsFileContent(creds)
+        let lastCredsFile = lastCredsContent ? writeCredentialsFile(cwd, creds) : null
         // Skills mount DSH-natively from the project root skills catalog; the
         // agent discovers and loads them through the skill tool on demand.
         scoped = await mountExecutionTools(scoped, { task, cwd, sessionRoot: runtime.sessionRoot, skillsDir: runtime.skillsDir, toolsDir: path.join(repoRoot, 'tools'), available: pluginAvailable,
@@ -318,12 +317,12 @@ export async function apply(ctx, options) {
         if (scoped.get('shellEnv')) {
           scoped.get('shellEnv').register({
             name: 'redx-creds-file',
-            variables: { DSH_CREDS_FILE: { description: 'Path to materialized plaintext credentials file (.redx-creds.txt) for this task' } },
+            variables: { DSH_CREDS_FILE: { description: 'Path to materialized global plaintext credentials file (.redx-creds.txt)' } },
             resolve: () => {
               const latest = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: resolvedTaskKey }) : []
-              const content = formatCredentialsFileContent(latest, credScope)
+              const content = formatCredentialsFileContent(latest)
               if (content !== lastCredsContent) {
-                lastCredsFile = content ? writeCredentialsFile(cwd, latest, credScope) : null
+                lastCredsFile = content ? writeCredentialsFile(cwd, latest) : null
                 lastCredsContent = content
               }
               return lastCredsFile ? { DSH_CREDS_FILE: lastCredsFile } : {}

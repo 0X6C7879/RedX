@@ -302,7 +302,7 @@ test('a stalled Soldier wakes Commander once per stall to choose a concrete seco
   f.legion.claimCommand()
   const cmdTools = legionTools(f.store, 'commander', f.p.id, () => {}, f.config)
   const use = (name: string, args: object) => cmdTools.find(tool => tool.name === name)!.execute('', args)
-  const boardDetail = (await use('legion_board', { taskKey: 'a', detail: true })).details as any
+  const boardDetail = (await use('legion_board', { taskKey: 'a', expand: true })).details as any
   assert.equal(boardDetail.details[0].facts[0].title, 'POST /login SQLi 实测否定')
   assert.match(boardDetail.details[0].surface, /endpoint:GET \/export/)
   assert.equal(boardDetail.details[0].todos[0].content, 'route one')

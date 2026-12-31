@@ -98,6 +98,12 @@ section[x-show="appPage === 'plugins'"]>.max-w-5xl{padding:20px}
 .cred-stats button[data-tone=cyan] strong{color:var(--rx-cyan)}
 .cred-stats button[data-tone=violet] strong{color:var(--rx-violet)}
 .cred-stats button[data-tone=green] strong{color:var(--rx-green)}
+.cred-toolbar-actions{gap:8px;flex-shrink:0}
+.cred-icon-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;padding:0!important;flex-shrink:0;color:var(--rx-text-secondary)}
+.cred-icon-btn:hover{background:var(--rx-surface-raised);color:var(--rx-text)}
+.cred-icon-btn svg{width:15px;height:15px;display:block}
+.cred-icon-btn.is-spinning svg{animation:cred-spin .8s linear infinite}
+@keyframes cred-spin{to{transform:rotate(360deg)}}
 .cred-primary-btn{border-color:var(--rx-coral)!important;background:var(--rx-coral-soft)!important;color:var(--rx-coral-bright)!important;font-weight:600}
 .cred-primary-btn:hover{background:rgba(216,139,131,.2)!important}
 .cred-scope-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;background:var(--rx-green-soft);color:var(--rx-green);font-size:11px;font-weight:600;vertical-align:middle;margin-left:8px}
@@ -109,15 +115,14 @@ section[x-show="appPage === 'plugins'"]>.max-w-5xl{padding:20px}
 .cred-mono{font:500 12px/1.6 "RedX Mono",ui-monospace,monospace;color:var(--rx-text);overflow-wrap:anywhere}
 .cred-secret-cell{display:flex;align-items:flex-start;gap:8px;min-width:190px;max-width:340px}
 .cred-secret-value{flex:1;min-width:0;font:500 12px/1.6 "RedX Mono",ui-monospace,monospace;color:var(--rx-text);overflow-wrap:anywhere}
-.cred-secret-value.is-masked{color:var(--rx-text-muted);letter-spacing:.08em}
 .cred-key-pre{margin:0;padding:8px 10px;border:1px solid var(--rx-border-soft);border-radius:8px;background:var(--rx-bg-soft);font:11px/1.55 "RedX Mono",ui-monospace,monospace;max-height:140px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:var(--rx-text-secondary)}
 .cred-inline-actions{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
 .cred-mini-btn{padding:2px 7px;border:1px solid var(--rx-border-soft);border-radius:6px;background:var(--rx-bg-soft);color:var(--rx-text-secondary);font-size:11px;white-space:nowrap}
 .cred-mini-btn:hover{border-color:var(--rx-border);background:var(--rx-surface-active);color:var(--rx-text)}
 .cred-mini-btn[data-tone=danger]:hover{border-color:var(--rx-danger);color:var(--rx-danger)}
-.cred-tags{display:flex;flex-wrap:wrap;gap:4px}
-.cred-tag{display:inline-flex;align-items:center;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 7px;border-radius:6px;font:500 10px/1.6 "RedX Mono",ui-monospace,monospace;background:var(--rx-surface-active);color:var(--rx-text-secondary)}
-.cred-tag[data-tone=ok]{background:var(--rx-green-soft);color:var(--rx-green)}
+.cred-icon-mini{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0}
+.cred-icon-mini svg{width:13px;height:13px;display:block}
+.cred-icon-mini[data-copied=true]{border-color:var(--rx-green);color:var(--rx-green)}
 .cred-source-link{color:var(--rx-cyan);font-size:12px;text-align:left}
 .cred-source-link:hover{text-decoration:underline}
 .cred-dialog{max-width:580px}

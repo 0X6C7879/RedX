@@ -14,9 +14,6 @@ export interface TaskCredential {
   user: string
   secret: string
   kind: CredentialKind
-  source: string
-  verifiedOn: string[]
-  triedTargets: string[]
   createdAt: number
   updatedAt: number
 }
@@ -25,9 +22,6 @@ export interface CredentialInput {
   user?: string
   secret: string
   kind?: CredentialKind
-  source?: string
-  verifiedOn?: string[]
-  triedTargets?: string[]
 }
 
 const JWT_RE = /^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/
@@ -35,24 +29,18 @@ const FLAG_RE = /^(?:flag|ctf|tsec)\{[^}\r\n]{4,}\}$/i
 const NON_SECRET_NOTE_RE = /\((?:[^)]*(?:user\s+only|not\s+disclosed|no\s+password|unknown|仅用户名|未泄露|未知|无密码)[^)]*)\)|\b(?:password\s+not\s+(?:disclosed|found|known)|user\s+only|not\s+disclosed)\b/i
 const VALID_KINDS = new Set<CredentialKind>(['password', 'key', 'token'])
 
-/**
- * Benchmark re-tests run as fresh Projects, so a cross-Project (`global`) default leaks a prior run's
- * verified answers into the next scoring Project. Default Benchmark to `project`: still reuses credentials
- * across the tasks of one run, but isolates other Projects. Standard (real ops) keeps `global` for learned reuse.
- * `REDX_CREDENTIAL_SCOPE` still overrides either way.
- */
-export function resolveCredentialScope(mode: ProjectMode, envValue = process.env.REDX_CREDENTIAL_SCOPE): CredentialScope {
+/** Global shared credential dictionary by default; `REDX_CREDENTIAL_SCOPE` still allows narrowing to `project` or `task`. */
+export function resolveCredentialScope(_mode: ProjectMode, envValue = process.env.REDX_CREDENTIAL_SCOPE): CredentialScope {
   const raw = envValue?.trim().toLowerCase()
   if (raw === 'global' || raw === 'project' || raw === 'task') return raw
-  return mode === 'benchmark' ? 'project' : 'global'
+  return 'global'
 }
 
 export function parseBulkCredentialsText(
   text: string,
-  defaults: { kind?: CredentialKind; source?: string } = {},
+  defaults: { kind?: CredentialKind } = {},
 ): CredentialInput[] {
   const kind = defaults.kind ?? 'password'
-  const source = defaults.source?.trim() || '手动导入'
   const items: CredentialInput[] = []
   const seen = new Set<string>()
   for (const rawLine of text.split(/\r?\n/)) {
@@ -69,7 +57,7 @@ export function parseBulkCredentialsText(
     const key = `${user}\0${secret}`
     if (seen.has(key)) continue
     seen.add(key)
-    items.push({ user, secret, kind, source })
+    items.push({ user, secret, kind })
   }
   return items
 }
@@ -78,9 +66,6 @@ export function normalizeCredentialInput(input: CredentialInput): {
   user: string
   secret: string
   kind: CredentialKind
-  source: string
-  verifiedOn: string[]
-  triedTargets: string[]
 } {
   const kind = input.kind ?? 'password'
   if (!VALID_KINDS.has(kind)) throw new HttpError(422, `Invalid credential kind: ${kind}`)
@@ -95,32 +80,19 @@ export function normalizeCredentialInput(input: CredentialInput): {
   if (JWT_RE.test(secret)) throw new HttpError(422, 'Transient JWT tokens do not belong in the credential store')
   if (FLAG_RE.test(secret)) throw new HttpError(422, 'Flag strings do not belong in the credential store')
   if (kind !== 'key' && NON_SECRET_NOTE_RE.test(secret)) throw new HttpError(422, 'Descriptive notes do not belong in the credential store')
-  const cleanList = (items?: string[]) => [...new Set((items ?? []).map(s => s.trim()).filter(Boolean))].slice(0, 32)
-  const source = (input.source ?? '').trim().slice(0, 160)
-  return { user, secret, kind, source, verifiedOn: cleanList(input.verifiedOn), triedTargets: cleanList(input.triedTargets) }
+  return { user, secret, kind }
 }
 
-export function formatCredentialsList(creds: TaskCredential[], limit = 25): Array<{
-  id: string
-  user: string
+/** Minimal model-facing credential list: all credentials with no count cap and no metadata noise. */
+export function formatCredentialsList(creds: TaskCredential[]): Array<{
+  user?: string
   secret: string
-  kind: CredentialKind
-  source?: string
-  verifiedOn?: string[]
-  triedTargets?: string[]
-  taskKey?: string
-  projectId?: string
+  kind?: Exclude<CredentialKind, 'password'>
 }> {
-  return creds.slice(0, limit).map(c => ({
-    id: c.id,
-    user: c.user,
+  return creds.map(c => ({
+    ...(c.user ? { user: c.user } : {}),
     secret: c.secret,
-    kind: c.kind,
-    ...(c.source ? { source: c.source } : {}),
-    ...(c.verifiedOn.length ? { verifiedOn: c.verifiedOn } : {}),
-    ...(c.triedTargets.length ? { triedTargets: c.triedTargets } : {}),
-    ...(c.taskKey ? { taskKey: c.taskKey } : {}),
-    ...(c.projectId ? { projectId: c.projectId } : {}),
+    ...(c.kind !== 'password' ? { kind: c.kind } : {}),
   }))
 }
 
@@ -129,30 +101,14 @@ export const isNegativeFactTitle = (title: string): boolean =>
 
 export const CREDS_FILENAME = '.redx-creds.txt'
 
-export interface CredentialFileScope {
-  projectId?: string
-  taskKey?: string
-}
-
-export function formatCredentialsFileContent(creds: TaskCredential[], currentScope?: CredentialFileScope): string {
-  const nonKey = creds.filter(c => c.kind !== 'key')
-  let ordered: TaskCredential[]
-  if (currentScope?.projectId && currentScope?.taskKey) {
-    const isCurrentTask = (c: TaskCredential) => c.projectId === currentScope.projectId && c.taskKey === currentScope.taskKey
-    const currentVerified = nonKey.filter(c => isCurrentTask(c) && c.verifiedOn.length > 0)
-    const currentUnverified = nonKey.filter(c => isCurrentTask(c) && c.verifiedOn.length === 0)
-    const crossVerified = nonKey.filter(c => !isCurrentTask(c) && c.verifiedOn.length > 0)
-    ordered = [...currentVerified, ...currentUnverified, ...crossVerified]
-  } else {
-    ordered = [...nonKey.filter(c => c.verifiedOn.length > 0), ...nonKey.filter(c => c.verifiedOn.length === 0)]
-  }
-  const rows = [...new Set(ordered.map(c => (c.user ? `${c.user}:${c.secret}` : c.secret)))]
+export function formatCredentialsFileContent(creds: TaskCredential[]): string {
+  const rows = [...new Set(creds.filter(c => c.kind !== 'key').map(c => (c.user ? `${c.user}:${c.secret}` : c.secret)))]
   return rows.length ? rows.join('\n') + '\n' : ''
 }
 
 /** Materializes plaintext user:secret pairs for direct consumption by bash scripts via $DSH_CREDS_FILE. */
-export function writeCredentialsFile(cwd: string, creds: TaskCredential[], currentScope?: CredentialFileScope): string | null {
-  const content = formatCredentialsFileContent(creds, currentScope)
+export function writeCredentialsFile(cwd: string, creds: TaskCredential[]): string | null {
+  const content = formatCredentialsFileContent(creds)
   if (!content) return null
   mkdirSync(cwd, { recursive: true })
   const file = path.join(cwd, CREDS_FILENAME)

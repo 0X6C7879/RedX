@@ -49,8 +49,8 @@ export function graphRoutes(router: Router, store: Store, planningTodos?: (proje
     const fgsEdges = [...projection.edges, ...live.edges]
     const rawSurface = scoped.readSurface(p(c))
     const surface = {
-      nodes: rawSurface.nodes.map(({ handle, status, prefix, updatedAt }) => ({
-        handle, status, prefix, updatedAt,
+      nodes: rawSurface.nodes.map(({ handle, status, prefix, note, updatedAt }) => ({
+        handle, status, prefix, ...(note ? { note } : {}), updatedAt,
       })),
       edges: rawSurface.edges.map(({ src, dst, rel }) => ({ src, dst, rel })),
     }
@@ -76,9 +76,6 @@ export function graphRoutes(router: Router, store: Store, planningTodos?: (proje
     user: Type.Optional(Type.String()),
     secret: Type.String({ minLength: 1 }),
     kind: Type.Optional(credentialKind),
-    source: Type.Optional(Type.String()),
-    verifiedOn: Type.Optional(Type.Array(Type.String())),
-    triedTargets: Type.Optional(Type.Array(Type.String())),
   }, { additionalProperties: false })
   router.add('GET', '/v2/credentials', c => {
     const projectId = c.url.searchParams.get('projectId') ?? undefined
@@ -98,7 +95,6 @@ export function graphRoutes(router: Router, store: Store, planningTodos?: (proje
       credentials: Type.Optional(Type.Array(credentialItemSchema, { minItems: 1, maxItems: 200 })),
       bulkText: Type.Optional(Type.String()),
       kind: Type.Optional(credentialKind),
-      source: Type.Optional(Type.String()),
       projectId: Type.Optional(Type.String()),
       graphId: Type.Optional(Type.String()),
       taskKey: Type.Optional(Type.String()),
@@ -106,7 +102,7 @@ export function graphRoutes(router: Router, store: Store, planningTodos?: (proje
     const items = input.credentials?.length
       ? input.credentials
       : input.bulkText?.trim()
-        ? parseBulkCredentialsText(input.bulkText, { kind: input.kind, source: input.source })
+        ? parseBulkCredentialsText(input.bulkText, { kind: input.kind })
         : []
     if (!items.length) throw new HttpError(422, 'Provide credentials or non-empty bulkText')
     send(c.res, store.upsertGlobalCredentials(items, { projectId: input.projectId, graphId: input.graphId, taskKey: input.taskKey }), 201)

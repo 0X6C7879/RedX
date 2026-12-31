@@ -111,3 +111,58 @@ test('frontend consolidates to 2 Tabs [FGS 图 | 攻击面] and removes legacy f
   assert.match(html, /setFgsMode\('surface'\).*攻击面/)
   assert.doesNotMatch(html, /fgs-surface\.js|redxSurface|attackSurface|fgs\.topology|cyTopo|cySurface|fgs-surface-meter|fgs-card-facts|setFgsMode\('coverage'\)|setFgsMode\('topology'\)|setFgsMode\('overview'\)/)
 })
+
+test('3D surface graph infers segment/host/service links, virtual /24 hubs, hop layers, and note search without mutating overviewData', () => {
+  const surface = {
+    nodes: [
+      { handle: 'ip:192.168.1.5', status: 'hit', prefix: 'ip', note: '22,80 open; socks5 :1080', updatedAt: 1 },
+      { handle: 'ip:192.168.1.6', status: 'done', prefix: 'ip', note: '22 open', updatedAt: 2 },
+      { handle: 'service:192.168.1.5:80(http)', status: 'hit', prefix: 'service', note: 'Portal RCE', updatedAt: 3 },
+      { handle: 'cidr:10.10.2.0/24', status: 'in_progress', prefix: 'cidr', note: '内网业务段', updatedAt: 4 },
+      { handle: 'ip:10.10.2.9', status: 'discovered', prefix: 'ip', note: '445,3389 open', updatedAt: 5 },
+    ],
+    edges: [
+      { src: 'ip:192.168.1.5', dst: 'cidr:10.10.2.0/24', rel: 'reaches' },
+    ],
+  }
+  const { app, helpers } = createSurfaceApp(surface)
+  const base = app.overviewData()
+  assert.equal(base.nodes.length, 5)
+  assert.equal(base.links.length, 1)
+
+  const scene = helpers.build3dTopologyData(base)
+  // Original overviewData untouched
+  assert.equal(base.nodes.length, 5)
+  assert.equal(base.links.length, 1)
+  // Virtual /24 hub connects the two 192.168.1.x hosts; explicit cidr connects 10.10.2.9; host connects service
+  assert.ok(scene.nodes.some((n: any) => n.virtual && n.handle === '192.168.1.0/24'))
+  assert.ok(scene.links.some((l: any) => l.inferred && l.src === '__seg__:192.168.1.0/24' && l.dst === 'ip:192.168.1.5'))
+  assert.ok(scene.links.some((l: any) => l.inferred && l.src === 'ip:192.168.1.5' && l.dst === 'service:192.168.1.5:80(http)'))
+  assert.ok(scene.links.some((l: any) => l.inferred && l.src === 'cidr:10.10.2.0/24' && l.dst === 'ip:10.10.2.9'))
+  // Hop layers separate entry segment (0) from pivoted segment (1)
+  assert.equal(scene.nodes.find((n: any) => n.handle === 'ip:192.168.1.5').hopLayer, 0)
+  assert.equal(scene.nodes.find((n: any) => n.handle === 'ip:10.10.2.9').hopLayer, 1)
+  // Search matches note content & edge colors include routes/resolves
+  app.overviewQuery = 'socks5'
+  assert.deepEqual(structuredClone(app.overviewSearchResults().map((n: any) => n.handle)), ['ip:192.168.1.5'])
+  assert.ok(helpers.SURFACE_REL_COLORS.routes)
+  assert.ok(helpers.SURFACE_REL_COLORS.resolves)
+})
+
+test('3D surface graph gives a single host a segment hub and clusters by explicit CIDR rather than /24', () => {
+  const surface = {
+    nodes: [
+      { handle: 'cidr:10.10.0.0/16', status: 'discovered', prefix: 'cidr', updatedAt: 1 },
+      { handle: 'ip:10.10.2.9', status: 'discovered', prefix: 'ip', note: '445 open', updatedAt: 2 },
+      { handle: 'ip:192.168.9.4', status: 'done', prefix: 'ip', note: '22 open', updatedAt: 3 },
+    ],
+    edges: [],
+  }
+  const { helpers } = createSurfaceApp(surface)
+  const scene = helpers.build3dTopologyData(createSurfaceApp(surface).app.overviewData())
+  assert.ok(scene.nodes.some((n: any) => n.virtual && n.handle === '192.168.9.0/24'))
+  assert.ok(scene.links.some((l: any) => l.inferred && l.src === '__seg__:192.168.9.0/24' && l.dst === 'ip:192.168.9.4'))
+  assert.ok(scene.links.some((l: any) => l.inferred && l.src === 'cidr:10.10.0.0/16' && l.dst === 'ip:10.10.2.9'))
+  assert.equal(scene.nodes.find((n: any) => n.handle === 'ip:10.10.2.9').clusterKey, 'seg:10.10.0.0/16')
+  assert.equal(scene.nodes.find((n: any) => n.handle === 'ip:10.10.2.9').segment, '10.10.0.0/16')
+})

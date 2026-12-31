@@ -1,4 +1,5 @@
-攻击面图（独立于 FGS，按需读写，不自动注入；仅记逻辑拓扑，不塞明文密钥/长脚本）：
-- 回看：只在方向卡住、换方向或接手停滞任务时读 read_surface，查未测的 `discovered`，以及拿到新 `cred:`/`pivot:`/`foothold:` 后值得重评的 `done`。
-- 记录：多入口/多主机/多 Flag/大二进制才建图。发现独立入口、立足点、隧道或能力随手 mark_surface；测完标 `done`/`hit`，误报/重复/超范围标 `invalid`；明文凭据走 record_credential，细节写 Fact。
-- 命名：`<prefix>:<identifier>`，立足点/隧道尽量用逻辑名（解绑易变外网 IP），如 `foothold:portal(rce)`、`webshell:portal(/backup/sh.php)`、`pivot:portal->intranet`、`host:intranet-oa`、`service:10.0.0.5:8080(http)`、`endpoint:POST http://10.0.0.5:8080/login`、`cred:admin@oa`、`fn:httpd!parse_packet`；边如 `contains`/`reaches`/`auth_to`/`calls`，关系不明不连。
+攻击面图（独立于 FGS，按需读写，不自动注入；仅记逻辑拓扑与极简要点，不塞明文密钥/长脚本）：
+- 读写：有资产/网段/服务/关键分析点随手 mark_surface，没有不记；规划、跨段或换方向按需 read_surface。
+- 节点：`<prefix>:<identifier>`（无编号，裸 IP/CIDR 自动补前缀）；状态 `discovered`/`in_progress`/`done`/`hit`/`invalid`，省 `status`/`note` 保留原值；`note` 限单行短词（建议 ≤60 字、超 120 截断，禁长句/多行，详证不写入 note）。
+- 粒度：read_surface 按网段→IP→服务→发现跳数分层；扫到网段记 `cidr:`。开放端口与代理写 `ip:` note（如 `22,80 open; socks <local-port>`），仅可利用服务建 `service:` 并挂其发现；跳板即 IP 节点；pwn/reverse/vm 用 `bin:`/`fn:`/`vm:` 加简短 note。
+- 连边（可选，省 `rel` 自动推断）：`cidr --contains--> ip`、`ip --reaches--> cidr|ip`（跨段 ip→ip 自动推为 `reaches`）、`cidr --routes--> cidr`、`host --resolves--> ip`、层级 `contains`。同 (src,dst) 后写覆盖，`rel:"drop"` 删边。

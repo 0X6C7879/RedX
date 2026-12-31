@@ -26,9 +26,11 @@
 .fgs-legend-row + .fgs-legend-row { margin-top: 8px; }
 .fgs-line { display: inline-block; width: 18px; border-top: 1.5px solid #64748b; }
 .fgs-line[data-tone=reaches] { border-top: 2px solid #38bdf8; }
+.fgs-line[data-tone=routes] { border-top: 2px solid #34d399; }
+.fgs-line[data-tone=resolves] { border-top: 2px solid #c084fc; }
 .fgs-line[data-tone=auth] { border-top: 2px solid #fb923c; }
 
-/* 3D Attack Surface HUD: 4-state filter pills + search + legend */
+/* 3D Attack Surface HUD: 5-state filter pills + search + legend */
 .fgs-overview { color: var(--rx-text-secondary); }
 #fgsOverview { position: absolute; inset: 0; }
 #fgsOverview:focus-visible { box-shadow: inset 0 0 0 2px rgba(216,139,131,.4) !important; }
@@ -65,6 +67,7 @@
 .fgs-card-title { margin: 10px 0 0; font: 600 13px/1.55 "RedX Mono", ui-monospace, monospace; color: var(--rx-text); overflow-wrap: anywhere; }
 .fgs-card-section { min-width: 0; margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--rx-border-soft); }
 .fgs-card-section > p { margin: 0 0 8px; font-size: 11px; color: var(--rx-text-muted); }
+.fgs-card-section > p.fgs-card-note { margin: 0; font-size: 12px; line-height: 1.5; color: var(--rx-text); overflow-wrap: anywhere; white-space: pre-wrap; }
 .fgs-edge-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 0; padding: 0; list-style: none; }
 .fgs-edge-list li { min-width: 0; }
 .fgs-edge-list button { display: flex; align-items: center; gap: 6px; width: 100%; max-width: 100%; min-width: 0; overflow: hidden; padding: 5px 8px; border-radius: 8px; background: rgba(255,255,255,.04); text-align: left; font-size: 11px; color: var(--rx-text); transition: background-color 160ms ease; }
@@ -121,5 +124,5 @@
 .wb-task-reusable { color: var(--rx-cyan); font-weight: 500; }
 .handoff-popover .rt-todo-panel { width: min(26rem, 80vw); right: 0; left: auto; }
 .handoff-popover-list { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 8px; max-height: 18rem; overflow-y: auto; }
-.handoff-popover-item { padding: 6px 8px; border: 1px solid var(--rx-border-soft); border-radius: 8px; background: var(--rx-bg-soft); font-size: 11px; line-height: 1.5; color: var(--rx-text-secondary); }
+.handoff-popover-item { padding: 6px 8px; border: 1px solid var(--rx-border-soft); border-radius: 8px; background: var(--rx-bg-soft); font-size: 11px; line-height: 1.5; color: var(--rx-text-secondary); overflow-wrap: anywhere; }
 .handoff-popover-item b { color: var(--rx-text); font-family: "RedX Mono", ui-monospace, monospace; }

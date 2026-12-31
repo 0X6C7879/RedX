@@ -217,10 +217,9 @@ window.redxFgsView = {
   fgsVisibleSteps() { return (this.fgs?.steps || []).filter(s => !s.deleted && (!this.fgsStepFilter || s.goalId === this.fgsStepFilter)); },
   fgsOpenReference(id) { const n = this.fgs?.nodes.find(n => n.id === id); if (n) this.selectFgsNode(n.nodeType, id); else if (this.fgsReferenceSteps().some(s => s.id === id && !s.deleted)) this.selectFgsNode('step', id); },
 
-  handoffRevealed: {},
   quickCredOpen: false,
   quickCredSaving: false,
-  quickCred: { user: '', secret: '', kind: 'password', source: '', verifiedOn: '' },
+  quickCred: { user: '', secret: '', kind: 'password' },
   fgsHandoffCount() {
     return this.fgs?.credentials?.length || 0;
   },
@@ -238,7 +237,6 @@ window.redxFgsView = {
     if (!this.quickCred.secret.trim()) { this.showToast('请输入密码 / 密钥 / Token', 'error'); return; }
     this.quickCredSaving = true;
     try {
-      const verifiedOn = this.quickCred.verifiedOn.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
       await this.api('POST', '/v2/credentials', {
         projectId: this.selectedProjectId,
         graphId: this.selectedGraphId,
@@ -247,11 +245,9 @@ window.redxFgsView = {
           user: this.quickCred.user.trim(),
           secret: this.quickCred.secret,
           kind: this.quickCred.kind,
-          source: this.quickCred.source.trim() || '手动录入',
-          ...(verifiedOn.length ? { verifiedOn } : {}),
         }],
       });
-      this.quickCred = { user: '', secret: '', kind: 'password', source: '', verifiedOn: '' };
+      this.quickCred = { user: '', secret: '', kind: 'password' };
       this.quickCredOpen = false;
       await this.loadProject(this.selectedProjectId);
       this.showToast('凭据已加入全局凭据库并同步到 Worker');

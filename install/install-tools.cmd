@@ -240,6 +240,22 @@ if !errorlevel! equ 0 (
     echo [WARN]  Ligolo-ng binaries - NOT FOUND
     set /a MISSING+=1
 )
+dir /b "%BIN_DIR%\fscan*" 2>nul | findstr /n "." >nul 2>&1
+if !errorlevel! equ 0 (
+    echo [OK]    fscan binaries
+    set /a FOUND+=1
+) else (
+    echo [WARN]  fscan binaries - NOT FOUND
+    set /a MISSING+=1
+)
+dir /b "%BIN_DIR%\linpeas.sh" "%BIN_DIR%\winPEAS*" "%BIN_DIR%\PrivescCheck.ps1" 2>nul | findstr /n "." >nul 2>&1
+if !errorlevel! equ 0 (
+    echo [OK]    Privesc enumerators ^(linpeas/les/pspy/winPEAS/PrivescCheck^)
+    set /a FOUND+=1
+) else (
+    echo [WARN]  Privesc enumerators - NOT FOUND
+    set /a MISSING+=1
+)
 
 echo.
 echo ==========================================
@@ -570,9 +586,35 @@ if not exist "%BIN_DIR%\plink.exe" (
     echo [SKIP]  plink.exe already exists
 )
 
+:: ── Privilege-escalation enumerators (uploaded to target foothold) ──
+set "PEASS=https://github.com/carlospolop/PEASS-ng/releases/latest/download"
+call :_dl_simple "%PEASS%/linpeas.sh" "linpeas.sh" "linpeas.sh"
+call :_dl_simple "https://raw.githubusercontent.com/The-Z-Labs/linux-exploit-suggester/master/linux-exploit-suggester.sh" "les.sh" "les.sh"
+for %%v in (pspy32 pspy64 pspy32s pspy64s) do call :_dl_simple "https://github.com/DominicBreuker/pspy/releases/download/v1.2.1/%%v" "%%v" "%%v"
+for %%a in (winPEASx64.exe winPEASx86.exe winPEASany.exe winPEAS.bat) do call :_dl_simple "%PEASS%/%%a" "%%a" "%%a"
+call :_dl_simple "https://github.com/itm4n/PrivescCheck/releases/latest/download/PrivescCheck.ps1" "PrivescCheck.ps1" "PrivescCheck.ps1"
+
+:: ── Intranet all-in-one scanner: fscan (host win_x64 + Linux/Windows upload variants) ──
+set "FSCAN_VER=2.2.4"
+set "FSCAN_BASE=https://github.com/shadow1ng/fscan/releases/download/v%FSCAN_VER%"
+call :_dl_simple "%FSCAN_BASE%/fscan_%FSCAN_VER%_windows_x64.exe" "fscan.exe" "fscan (windows_x64)"
+for %%v in (linux_x64 linux_arm64 linux_x32) do call :_dl_simple "%FSCAN_BASE%/fscan_%FSCAN_VER%_%%v" "fscan_%%v" "fscan_%%v"
+for %%v in (windows_x64.exe windows_x32.exe) do call :_dl_simple "%FSCAN_BASE%/fscan_%FSCAN_VER%_%%v" "fscan_%%v" "fscan_%%v"
+
 echo.
 echo [OK] Portable binaries done.
 echo.
+goto :eof
+
+:: Download one file to %BIN_DIR% unless present:  call :_dl_simple <url> <outfile> <label>
+:_dl_simple
+if exist "%BIN_DIR%\%~2" (
+    echo [SKIP]  %~3 already exists
+    goto :eof
+)
+echo [>>]   Downloading %~3 ...
+%PS% "$p='%PROXY_URL%'; $wc=New-Object Net.WebClient; if($p){$wc.Proxy=New-Object Net.WebProxy($p)}; $wc.DownloadFile('%~1','%BIN_DIR%\%~2')" >nul 2>&1
+if exist "%BIN_DIR%\%~2" (echo [OK]    %~3) else (echo [WARN]  %~3 download failed)
 goto :eof
 
 :: ============================================================================
@@ -648,7 +690,7 @@ echo   RedX Tools Installation Complete
 echo ==========================================
 echo.
 echo   Directory layout:
-echo     tools\bin\          Portable binaries (chisel, ligolo-ng, plink)
+echo     tools\bin\          Portable binaries (chisel, ligolo-ng, plink, fscan, linpeas/les/pspy/winPEAS/PrivescCheck)
 echo     tools\wordlists\    SecLists, nuclei-templates
 echo     tools\payloads\     PayloadsAllTheThings
 echo     tools\poc\          pwntools tutorial

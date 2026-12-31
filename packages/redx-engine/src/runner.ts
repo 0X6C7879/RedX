@@ -21,7 +21,7 @@ import { validateToolArguments } from './tool-validation.ts'
 import { activeEvidence, HttpError } from './types.ts'
 import { INERT_SCAN_CREATOR, PLANNER_IGNORED_EVENT_SQL, eventViews, nodeContent, nodeView } from './graph-content.ts'
 import { formatSurfaceText } from './surface.ts'
-import { CREDS_FILENAME, formatCredentialsFileContent, formatCredentialsList, harvestWorkspaceHits, isNegativeFactTitle, writeCredentialsFile, type CredentialKind } from './reusable-state.ts'
+import { formatCredentialsList, harvestWorkspaceHits, isNegativeFactTitle, writeCredentialsFile, type CredentialKind } from './reusable-state.ts'
 import { ingestScanFile } from './scan-ingest.ts'
 import { reporterTools } from './reporter.ts'
 import { boundNonExecResult } from './result-summary.ts'
@@ -60,10 +60,10 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
   const planning = !!step && taskTodoOwner(step,store)
   const isPlanner = isGraphPlannerRole(step?.role)
   const capacity = () => isPlanner ? {planningCapacity:store.planningCapacity(run.projectId,maxSteps())} : {}
-  const kinds = ['fact', 'goal', 'step', 'finding', 'hint', 'observation'] as const
+  const kinds = standard ? (['fact', 'goal', 'step', 'finding', 'hint', 'observation'] as const) : (['fact', 'goal', 'step', 'hint', 'observation'] as const)
   const executorGoal = step && !isReportStep(step) && !isPlanner ? step.goalId : undefined
   const goalScope = (goalId = executorGoal) => goalId ? store.goalPath(run.projectId, goalId) : undefined
-  const readGraph = tool('read_graph', `无 id 读 title 索引；有 id 读摘要（detail=doc 展开引用）。${standard ? 'Worker' : 'Soldier'} 默认读所属 Goal 路径，goalId 可指定子路径。`, Type.Object({ id: Type.Optional(Type.String()), detail: Type.Optional(Type.Union([Type.Literal('summary'), Type.Literal('doc')])), offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), order:Type.Optional(Type.Union([Type.Literal('oldest'),Type.Literal('newest')])), kinds: Type.Optional(Type.Array(Type.Union(kinds.map(k => Type.Literal(k))), { uniqueItems: true })), goalId: Type.Optional(Type.String()) }, { additionalProperties: false }), async args => {
+  const readGraph = tool('read_graph', isPlanner ? '无 id 读全图 title 索引(goalId 可限定子路径)；有 id 读摘要(detail=doc 展开引用)' : '无 id 读本 Goal 路径 title 索引(传根 goalId 看全图)；有 id 读摘要(detail=doc 展开引用)', Type.Object({ id: Type.Optional(Type.String()), detail: Type.Optional(Type.Union([Type.Literal('summary'), Type.Literal('doc')])), offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), order:Type.Optional(Type.Union([Type.Literal('oldest'),Type.Literal('newest')])), kinds: Type.Optional(Type.Array(Type.Union(kinds.map(k => Type.Literal(k))), { uniqueItems: true })), goalId: Type.Optional(Type.String()) }, { additionalProperties: false }), async args => {
     if (args.id) return { ...readView(store.readNode(run.projectId, args.id, args.detail)), ...capacity() }
     const offset = args.offset ?? 0, limit = args.limit ?? 100, selected = new Set(args.kinds ?? kinds)
     const scope = goalScope(args.goalId)
@@ -88,52 +88,53 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
       {
         name: 'read_surface',
         label: 'read_surface',
-        description: "卡住或换方向时回看攻击面图（五态全量，无建议）；可按 status/prefix 过滤。",
-        parameters: Type.Object({ status: Type.Optional(Type.Array(surfaceStatusSchema, { uniqueItems: true })), prefix: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }),
+        description: "读完整攻击面拓扑（网段→IP→可利用服务→发现，无过滤，无建议）。",
+        parameters: Type.Object({}, { additionalProperties: false }),
         executionMode: 'sequential',
         isConcurrencySafe: () => true,
-        execute: async (_id: string, args: { status?: SurfaceStatus[]; prefix?: string }) => {
-          const surface = store.readSurface(run.projectId, { status: args.status, prefix: args.prefix })
+        execute: async () => {
+          const surface = store.readSurface(run.projectId)
           const text = formatSurfaceText(surface)
           return { content: [{ type: 'text' as const, text }], details: { ...surface, text } }
         },
       } as unknown as AgentTool,
-      tool('mark_surface', "随手记录/更新攻击面节点（<prefix>:<identifier>+五态）与边；省略 status 保留原态，无效标 invalid，边端点自动创建。", Type.Object({
+      tool('mark_surface', "记/更攻击面节点（<prefix>:<id>）与可选边；note 限单行极简短词（超 120 截断），省 status/note 保留原值，无效标 invalid，rel 可省或传 drop 删边。", Type.Object({
         items: Type.Optional(Type.Array(Type.Object({
           handle: Type.String({ minLength: 1 }),
           status: Type.Optional(surfaceStatusSchema),
+          note: Type.Optional(Type.String()),
         }, { additionalProperties: false }))),
         edges: Type.Optional(Type.Array(Type.Object({
           src: Type.String({ minLength: 1 }),
           dst: Type.String({ minLength: 1 }),
-          rel: Type.String({ minLength: 1 }),
+          rel: Type.Optional(Type.String({ minLength: 1 })),
         }, { additionalProperties: false }))),
       }, { additionalProperties: false }), args => {
         const items = args.items ?? [], edges = args.edges ?? []
         if (!items.length && !edges.length) throw new HttpError(422, 'Provide at least one item or edge')
-        return store.upsertSurface(run.projectId, { items: items.map(i => ({ handle: i.handle, ...(i.status !== undefined ? { status: i.status as SurfaceStatus } : {}) })), edges }, { source: worker.name })
+        const res = store.upsertSurface(run.projectId, {
+          items: items.map(i => ({ handle: i.handle, ...(i.status !== undefined ? { status: i.status as SurfaceStatus } : {}), ...(i.note !== undefined ? { note: i.note } : {}) })),
+          edges: edges.map(e => ({ src: e.src, dst: e.dst, ...(e.rel !== undefined ? { rel: e.rel } : {}) })),
+        }, { source: worker.name })
+        return preformatted(JSON.stringify({ nodes: res.handles.length, created: res.createdHandles.length, edges: res.edgesCreated }), res)
       }),
-      tool('record_credential', "登记任务过程中发现的任意明文密码/账号密钥/Token（不限于已验证成功：配置、源码、DB、日志、哈希解出、响应泄露或已验证命中均可立即入库；secret 仅填真实明文值，拒收说明性文本、一次性 JWT 或 Flag；已验证填 verifiedOn，未验证留空）；按当前作用域共享并自动同步至 .redx-creds.txt。", Type.Object({
+      tool('record_credential', "存任意明文密码/密钥/Token 到全局共用凭据库（配置/源码/DB/日志/泄露/命中均可；secret 仅填明文，拒一次性 JWT/Flag/说明文字）。password/token 最长 256 并同步 $DSH_CREDS_FILE；超过 256 或 PEM/私钥用 kind=key（最长 4096，仅入库）", Type.Object({
         credentials: Type.Array(Type.Object({
           user: Type.Optional(Type.String()),
-          secret: Type.String({ minLength: 1 }),
-          kind: Type.Optional(Type.Union([Type.Literal('password'), Type.Literal('key'), Type.Literal('token')])),
-          source: Type.Optional(Type.String()),
-          verifiedOn: Type.Optional(Type.Array(Type.String())),
-          triedTargets: Type.Optional(Type.Array(Type.String())),
+          secret: Type.String({ minLength: 1, description: 'password/token≤256；超过 256 或 PEM/私钥用 kind=key（≤4096）' }),
+          kind: Type.Optional(Type.Union([Type.Literal('password'), Type.Literal('key'), Type.Literal('token')], { description: '默认 password；私钥/长密钥用 key' })),
         }, { additionalProperties: false }), { minItems: 1, maxItems: 32 }),
       }, { additionalProperties: false }), args => {
         const res = store.upsertCredentials(run.projectId, args.credentials.map(item => ({ ...item, kind: item.kind as CredentialKind | undefined })), { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
         if (run.workspaceRoot) {
           const all = store.listCredentials(run.projectId, { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
-          const resolvedTaskKey = step?.taskKey ?? (run.graphId ? store.projectGraph(run.projectId, run.graphId).taskKey ?? run.graphId : undefined)
-          writeCredentialsFile(run.workspaceRoot, all, { projectId: run.projectId, taskKey: resolvedTaskKey })
+          writeCredentialsFile(run.workspaceRoot, all)
         }
-        return preformatted(JSON.stringify({ saved: res.count, ids: res.saved.map(c => c.id) }), res)
+        return preformatted(JSON.stringify({ saved: res.count }), res)
       }),
-      tool('list_credentials', "查已沉淀的明文凭据库（按本题→当前作用域→已验证优先排序）；认证校验前优先使用。", Type.Object({}, { additionalProperties: false }), () => {
+      tool('list_credentials', "按需获取全局共用凭据库全部明文凭据（无条数限制，跨题当密码字典复用；Shell 也可直接读 $DSH_CREDS_FILE）", Type.Object({}, { additionalProperties: false }), () => {
         const creds = store.listCredentials(run.projectId, { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
-        return { count: creds.length, credentials: formatCredentialsList(creds, 50) }
+        return { count: creds.length, credentials: formatCredentialsList(creds) }
       }, false, () => true),
     )
   }
@@ -202,7 +203,7 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
       return preformatted(JSON.stringify(compact), synced)
     }))
     tools.push(
-      tool('submit_fact', `发布增量确证 Fact（含带条件实测否定，不含工具/API 故障）。title 带关键条件，description≤${FACT_DESCRIPTION_MAX_CHARS}字仅写结论/范围/凭据/排除依据（完整输出/测试矩阵存文件挂 evidence[].path）。`, Type.Object({ title: Type.String({ minLength: 1 }), description: Type.String({ minLength: 1, maxLength: FACT_DESCRIPTION_MAX_CHARS, description: '仅写结论/范围/凭据/排除依据，完整输出或测试矩阵存文件挂 evidence[].path' }), evidence: Type.Array(Type.Object({ path: Type.String({ minLength: 1 }), description: Type.Optional(Type.String()) }), { minItems: 1 }) }, { additionalProperties: false }), args => {
+      tool('submit_fact', `发布增量确证 Fact（含带条件实测否定，不含工具/API 故障）。title 带关键条件，description≤${FACT_DESCRIPTION_MAX_CHARS}字仅写结论/范围/排除依据，不粘口令（完整输出/测试矩阵存文件挂 evidence[].path）。`, Type.Object({ title: Type.String({ minLength: 1 }), description: Type.String({ minLength: 1, maxLength: FACT_DESCRIPTION_MAX_CHARS, description: '仅写结论/范围/排除依据，不粘口令；完整输出或测试矩阵存文件挂 evidence[].path' }), evidence: Type.Array(Type.Object({ path: Type.String({ minLength: 1 }), description: Type.Optional(Type.String()) }), { minItems: 1 }) }, { additionalProperties: false }), args => {
         const trimmed = args.description.trim()
         const storage = new ProjectEvidence(store, config.workspaceRoot)
         const evidence = args.evidence.map(item => {
@@ -213,14 +214,16 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
         const ack = { id: fact.id, title: fact.title, ...(fact.stepId ? { stepId: fact.stepId } : {}), evidenceCount: fact.evidence.length }
         return preformatted(JSON.stringify(ack), fact)
       }),
-      ...(standard ? [tool('submit_finding', "仅注册本目标已触发且验证的漏洞，不凭版本/CVE/猜测。title 名称、type 类别、description 摘要，severity/assetIds/factIds 保留。仅按 Planner 请求在原 Worker Session 写报告，不自动建报告 Agent；新 Finding 经 FGS 增量通知调度者。", Type.Object({ title: Type.String(), description: Type.String(), type: Type.String(), severity: Type.Union(['critical','high','medium','low'].map(v => Type.Literal(v))), assetIds: Type.Array(Type.String()), factIds: refs }), args => store.addFinding(run.projectId, { ...args, creator: worker.name, runId: run.id }))] : []),
+      ...(standard ? [tool('submit_finding', "仅注册本目标已触发且验证的漏洞，不凭版本/CVE/猜测。title 名称、type 类别、description 摘要，severity/assetIds/factIds 保留。仅按 Planner 请求在原 Worker Session 写报告，不自动建报告 Agent；新 Finding 经 FGS 增量通知调度者。", Type.Object({ title: Type.String(), description: Type.String({ maxLength: FACT_DESCRIPTION_MAX_CHARS }), type: Type.String(), severity: Type.Union(['critical','high','medium','low'].map(v => Type.Literal(v))), assetIds: Type.Array(Type.String()), factIds: refs }), args => store.addFinding(run.projectId, { ...args, creator: worker.name, runId: run.id }))] : []),
       // Intentionally non-domained (omitted from domain-catalog.json): standalone scanner file-ingestion tool.
-      tool('ingest_scan', "摄取工作目录相对路径扫描/逆向输出（nmap-xml/bbot-jsonl/ghidra-json/nm-symbols）入攻击面图并写不唤醒 Planner 的汇总 Fact；nmap/bbot 按 scope 过滤，逆向限 120 函数。", Type.Object({ format: Type.Union([Type.Literal('nmap-xml'), Type.Literal('bbot-jsonl'), Type.Literal('ghidra-json'), Type.Literal('nm-symbols')]), path: Type.String({ minLength: 1 }), target: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }), args => {
+      tool('ingest_scan', "摄取工作目录相对路径扫描/逆向输出（nmap-xml/bbot-jsonl/fscan/ghidra-json/nm-symbols）入攻击面图并写不唤醒 Planner、不挂本 Step 的汇总 Fact。nmap/bbot/fscan 按本题 scope 与 currentTargets 过滤，excludedTargets/oldTargets 不写入；开放端口写入主机 note，不按端口建 service 节点；target 为 CIDR 时写入该 cidr 并 contains 到发现的 IP。逆向只建 bin 节点并在 note 记函数数量。扫描汇总 Fact 不算本 Step 结论 Fact。", Type.Object({ format: Type.Union([Type.Literal('nmap-xml'), Type.Literal('bbot-jsonl'), Type.Literal('fscan'), Type.Literal('ghidra-json'), Type.Literal('nm-symbols')]), path: Type.String({ minLength: 1 }), target: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }), args => {
         const workspaceRoot = run.workspaceRoot ?? path.join(config.workspaceRoot ?? path.join(os.tmpdir(), 'redx-workspaces'), run.projectId)
         const originId = run.graphId ? store.projectGraph(run.projectId, run.graphId).originId : 'origin'
         const scopeText = store.scopeFact(run.projectId).description + '\n' + store.node<Fact>(run.projectId, originId, 'fact').description
-        const benchmarkHosts = store.project(run.projectId).benchmarkHosts
-        const ingested = ingestScanFile(store, run.projectId, { workspaceRoot, format: args.format, filePath: args.path, target: args.target, scopeText, benchmarkHosts, runId: run.id, creator: worker.name })
+        const targets = currentTargets(store, run.projectId, step?.taskKey)
+        const benchmarkHosts = step?.taskKey && targets.currentTargets?.length ? { [step.taskKey]: targets.currentTargets } : undefined
+        const excludeHosts = [...(targets.excludedTargets ?? []), ...(targets.oldTargets ?? [])]
+        const ingested = ingestScanFile(store, run.projectId, { workspaceRoot, format: args.format, filePath: args.path, target: args.target, scopeText, benchmarkHosts, excludeHosts, runId: run.id, creator: worker.name })
         return ingested.handles.length > 20
           ? { ...ingested, handles: ingested.handles.slice(0, 20), handlesOmitted: ingested.handles.length - 20 }
           : ingested
@@ -236,7 +239,7 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
   }
   if (!reporting && !isGraphPlannerRole(step?.role) && hasOfflineKnowledge(config, run.projectId)) tools.push(...knowledgeTools(evidenceRoot, context))
   const roleToolNames = new Set(roleTools.map(t => t.name))
-  const plannerTools = new Set(['read_graph','read_graph_delta','read_surface','mark_surface','record_credential','list_credentials','evidence_read','project_evidence_read', ...roleToolNames])
+  const plannerTools = new Set(['read_graph','read_graph_delta','read_surface','mark_surface','evidence_read','project_evidence_read', ...roleToolNames])
   return tools.filter(t => !isGraphPlannerRole(step?.role) || plannerTools.has(t.name)).map(t => ({ ...t, execute: async (...args) => {
     if (!roleToolNames.has(t.name)) validateToolArguments(t.name, t.parameters, args[1])
     if (!efficiencyToolAvailable(context, t.name)) throw new Error('Efficiency tool plugin is disabled')
@@ -374,10 +377,7 @@ function executionContext(store:Store,run:Run) {
   // A prerequisite on another Goal path is outside this Step's read_graph slice, so its Facts are delivered here.
   const prerequisiteFacts = step && 'dependsOn' in step ? (step.dependsOn ?? []).flatMap(id=>store.node<Step>(run.projectId,id,'step').factIds).filter(id=>activeEvidence(store.node<Fact>(run.projectId,id,'fact'))) : []
   const targets = currentTargets(store,run.projectId,step?.taskKey)
-  const resolvedTaskKey = step?.taskKey ?? (run.graphId ? store.projectGraph(run.projectId, run.graphId).taskKey ?? run.graphId : undefined)
-  const creds = run.graphId ? store.listCredentials(run.projectId, { graphId: run.graphId, taskKey: resolvedTaskKey }) : []
   const envReset = environmentResetNotice(store, run, step?.taskKey, step && taskTodoOwner(step, store) ? 'solo' : 'step')
-  const hasFileCreds = !!run.workspaceRoot && formatCredentialsFileContent(creds, { projectId: run.projectId, taskKey: resolvedTaskKey }).length > 0
   const recentBackgroundHits = run.workspaceRoot ? harvestWorkspaceHits(run.workspaceRoot, { includeSelf: false, includeSiblings: true }) : []
   const depIds = step ? [...new Set([...step.sourceIds, ...prerequisiteFacts])].filter(id => id !== origin.id) : []
   const depIdSet = new Set(depIds)
@@ -391,7 +391,6 @@ function executionContext(store:Store,run:Run) {
     ...(knownFacts.length ? { knownFacts } : {}),
     ...targets,
     ...(envReset ? { environmentReset: envReset } : {}),
-    ...(creds.length ? { credentials: formatCredentialsList(creds, 15), ...(creds.length > 15 ? { globalCredsTotal: creds.length } : {}), ...(hasFileCreds ? { credsFile: CREDS_FILENAME } : {}) } : {}),
     ...(recentBackgroundHits.length ? { recentBackgroundHits } : {}),
     ...(run.handoff ? { handoff: { confirmedState: run.handoff, predecessorRunId: run.predecessorRunId } } : {}),
     ...(hints.length ? { hints: { unverified: true, items: hints.slice(0, 8).map(h => ({ id: h.id, content: h.content })), hasMore: hints.length > 8,
@@ -485,7 +484,6 @@ export function plannerContext(store: Store, run: Run, maxSteps: number | null, 
     return{goals:page('goal',20),steps:{items:[...liveSteps,...hotSettled].map(compact),total:scoped.nodeCount(run.projectId,'step'),hotCount:liveSteps.length+hotSettled.length,collapsedCount},facts:factsPage(),...(isStandard?{findings:page('finding',24)}:{}),hints:page('hint',12),...(coldDigest?{coldDigest}:{})}
   }
   const targets = currentTargets(store,run.projectId,graph.taskKey)
-  const creds = store.listCredentials(run.projectId, { graphId: graph.id, taskKey: graph.taskKey ?? undefined })
   const envReset = environmentResetNotice(store, run, graph.taskKey, 'planner')
   const recentBackgroundHits = run.workspaceRoot ? harvestWorkspaceHits(run.workspaceRoot, { includeSelf: false, includeSiblings: true }) : []
   // Keep static task identity/scope/goal/routing ahead of volatile per-round state (platformProgress, capacity, todos, plannerRound).
@@ -493,7 +491,6 @@ export function plannerContext(store: Store, run: Run, maxSteps: number | null, 
     ...(!incremental ? { ...benchmarkContext(store,run.projectId), scope:{id:graph.originId,description:scoped.node<Fact>(run.projectId,graph.originId,'fact').description}, goal:{id:goal.id,description:goal.description,status:goal.status}, ...(isStandard?{}:{mission:planner.description}) } : {}),
     ...targets,
     ...(envReset ? { environmentReset: envReset } : {}),
-    ...(creds.length ? { credentials: formatCredentialsList(creds, 15), ...(creds.length > 15 ? { globalCredsTotal: creds.length } : {}) } : {}),
     ...(recentBackgroundHits.length ? { recentBackgroundHits } : {}),
     ...(progress ? { platformProgress:`${progress.correct_flag_count??'?'}/${progress.flag_count??'?'} (platform, not local submissions)` } : {}),
     planningCapacity:scoped.planningCapacity(run.projectId,maxSteps),

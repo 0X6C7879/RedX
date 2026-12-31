@@ -11,12 +11,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { promisify } from 'node:util'
-import { CONTEXT_FACT_SQL, INERT_SCAN_CREATOR, PLANNER_IGNORED_EVENT_SQL, factTitle, nodeContent } from './graph-content.ts'
-import { assertSurfaceStatus, normalizeSurfaceHandle, surfacePrefix } from './surface.ts'
+import { CONTEXT_FACT_SQL, INERT_SCAN_CREATOR, SCAN_SUMMARY_CREATOR, PLANNER_IGNORED_EVENT_SQL, factTitle, nodeContent } from './graph-content.ts'
+import { assertSurfaceStatus, inferSurfaceEdgeRel, normalizeSurfaceHandle, normalizeSurfaceNote, surfacePrefix } from './surface.ts'
 import { normalizeCredentialInput, resolveCredentialScope, type CredentialInput, type CredentialKind, type CredentialScope, type TaskCredential } from './reusable-state.ts'
 import { cacheHitRate } from './token-usage.ts'
 import { activeEvidence, DEFAULT_TACTICS, HttpError, integer, now, requiredText, isScopeId } from './types.ts'
-import type { Activity, Evidence, Fact, Finding, Goal, Graph, GraphEvent, GraphNode, Input, Json, LegionAssignment, Project, ProjectGraph, Run, Step, Worker, GraphPlanner, TaskAssignment, EngineConfig, Tactics, SurfaceEdge, SurfaceGraph, SurfaceMarkInput, SurfaceNode, SurfaceReadFilter, SurfaceStatus, SurfaceUpsertResult } from './types.ts'
+import type { Activity, Evidence, Fact, Finding, Goal, Graph, GraphEvent, GraphNode, Input, Json, LegionAssignment, Project, ProjectGraph, Run, Step, Worker, GraphPlanner, TaskAssignment, EngineConfig, Tactics, SurfaceEdge, SurfaceGraph, SurfaceMarkInput, SurfaceNode, SurfaceStatus, SurfaceUpsertResult } from './types.ts'
 import { auditRole, conversationAuditEvents, HISTORICAL_STANDARD_ROLES } from './audit-projection.ts'
 
 export const ACTIVE_NODE_SQL = "COALESCE(json_extract(data,'$.deleted'),0)=0"
@@ -262,6 +262,7 @@ export class Store {
         handle      TEXT    NOT NULL,
         status      TEXT    NOT NULL DEFAULT 'discovered'
                     CHECK (status IN ('discovered', 'in_progress', 'done', 'hit', 'invalid')),
+        note        TEXT,
         created_at  INTEGER NOT NULL,
         updated_at  INTEGER NOT NULL,
         PRIMARY KEY (project_id, graph_id, handle),
@@ -377,6 +378,9 @@ export class Store {
     } finally {
       this.db.exec('PRAGMA foreign_keys = ON')
     }
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='surface_nodes'").get()
+      && !this.db.prepare('PRAGMA table_info(surface_nodes)').all().some((c: any) => c.name === 'note'))
+      this.db.exec('ALTER TABLE surface_nodes ADD COLUMN note TEXT')
   }
   private migrateCommandOutcomes() {
     if(this.db.prepare("SELECT 1 FROM metadata WHERE key='tool-command-outcomes' AND value='2'").get())return
@@ -1076,7 +1080,10 @@ export class Store {
       const insertDefault = this.stmt("INSERT OR IGNORE INTO surface_nodes(project_id,graph_id,handle,status,created_at,updated_at) VALUES (?,?,?,'discovered',?,?)")
       const upsertWithStatus = this.stmt('INSERT INTO surface_nodes(project_id,graph_id,handle,status,created_at,updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(project_id,graph_id,handle) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at')
       const upsertKeepStatus = this.stmt("INSERT INTO surface_nodes(project_id,graph_id,handle,status,created_at,updated_at) VALUES (?,?,?,'discovered',?,?) ON CONFLICT(project_id,graph_id,handle) DO UPDATE SET updated_at=excluded.updated_at")
-      const insertEdge = this.stmt('INSERT OR IGNORE INTO surface_edges(project_id,graph_id,src,dst,rel,created_at) VALUES (?,?,?,?,?,?)')
+      const existingEdge = this.stmt('SELECT rel FROM surface_edges WHERE project_id=? AND graph_id=? AND src=? AND dst=?')
+      const deletePair = this.stmt('DELETE FROM surface_edges WHERE project_id=? AND graph_id=? AND src=? AND dst=?')
+      const insertEdge = this.stmt('INSERT INTO surface_edges(project_id,graph_id,src,dst,rel,created_at) VALUES (?,?,?,?,?,?)')
+      const setNote = this.stmt('UPDATE surface_nodes SET note=?, updated_at=? WHERE project_id=? AND graph_id=? AND handle=?')
 
       for (const item of items) {
         const handle = normalizeSurfaceHandle(item.handle)
@@ -1087,6 +1094,10 @@ export class Store {
         } else {
           upsertKeepStatus.run(projectId, graphId, handle, ts, ts)
         }
+        if (item.note !== undefined) {
+          const note = normalizeSurfaceNote(String(item.note))
+          setNote.run(note || null, ts, projectId, graphId, handle)
+        }
         if (!existed) created.push(handle)
         touched.add(handle)
       }
@@ -1094,12 +1105,25 @@ export class Store {
       for (const edge of edges) {
         const src = normalizeSurfaceHandle(edge.src)
         const dst = normalizeSurfaceHandle(edge.dst)
-        const rel = requiredText(edge.rel, 'rel')
+        const rel = inferSurfaceEdgeRel(src, dst, edge.rel)
+        const current = existingEdge.all(projectId, graphId, src, dst) as Array<{ rel: string }>
+        if (rel === 'drop') {
+          if (current.length) {
+            deletePair.run(projectId, graphId, src, dst)
+            touched.add(src)
+            touched.add(dst)
+          }
+          continue
+        }
         if (insertDefault.run(projectId, graphId, src, ts, ts).changes) created.push(src)
         if (insertDefault.run(projectId, graphId, dst, ts, ts).changes) created.push(dst)
         touched.add(src)
         touched.add(dst)
-        if (insertEdge.run(projectId, graphId, src, dst, rel, ts).changes) edgesCreated++
+        if (current.length !== 1 || current[0].rel !== rel) {
+          if (current.length) deletePair.run(projectId, graphId, src, dst)
+          insertEdge.run(projectId, graphId, src, dst, rel, ts)
+          edgesCreated++
+        }
       }
 
       if (touched.size || edgesCreated) {
@@ -1109,38 +1133,25 @@ export class Store {
       return { graphId, handles: [...touched], createdHandles: created, edgesCreated }
     })
   }
-  readSurface(projectId: string, filter?: SurfaceReadFilter, graphId?: string): SurfaceGraph {
+  readSurface(projectId: string, graphId?: string): SurfaceGraph {
     this.project(projectId)
     const resolvedGraphId = this.resolveSurfaceGraphId(projectId, graphId)
-    const statuses = filter?.status?.length ? filter.status.map(s => assertSurfaceStatus(s)) : null
-    const rawPrefix = filter?.prefix?.trim().toLowerCase() || ''
-
-    const where: string[] = ['project_id=?', 'graph_id=?']
-    const params: (string | number)[] = [projectId, resolvedGraphId]
-    if (statuses) {
-      where.push(`status IN (${statuses.map(() => '?').join(',')})`)
-      params.push(...statuses)
-    }
-    const rows = this.db.prepare(`SELECT handle,status,created_at,updated_at FROM surface_nodes WHERE ${where.join(' AND ')} ORDER BY created_at ASC, handle ASC`).all(...params) as Array<{ handle: string; status: SurfaceStatus; created_at: number; updated_at: number }>
-
-    const filteredRows = rawPrefix
-      ? rows.filter(r => rawPrefix.includes(':') ? r.handle.toLowerCase().startsWith(rawPrefix) : surfacePrefix(r.handle) === rawPrefix)
-      : rows
-
-    const nodes: SurfaceNode[] = filteredRows.map(row => ({
+    const rows = this.stmt('SELECT handle,status,note,created_at,updated_at FROM surface_nodes WHERE project_id=? AND graph_id=? ORDER BY created_at ASC, handle ASC').all(projectId, resolvedGraphId) as Array<{ handle: string; status: SurfaceStatus; note: string | null; created_at: number; updated_at: number }>
+    const nodes: SurfaceNode[] = rows.map(row => ({
       handle: row.handle,
       status: row.status,
       prefix: surfacePrefix(row.handle),
+      ...(row.note ? { note: row.note } : {}),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     }))
-    const handleSet = new Set(nodes.map(n => n.handle))
     const edgeRows = this.stmt('SELECT src,dst,rel,created_at FROM surface_edges WHERE project_id=? AND graph_id=? ORDER BY created_at ASC, src ASC, dst ASC, rel ASC').all(projectId, resolvedGraphId) as Array<{ src: string; dst: string; rel: string; created_at: number }>
-    const edges: SurfaceEdge[] = []
-    for (const row of edgeRows) {
-      if ((statuses || rawPrefix) && (!handleSet.has(row.src) || !handleSet.has(row.dst))) continue
-      edges.push({ src: row.src, dst: row.dst, rel: row.rel, createdAt: Number(row.created_at) })
-    }
+    const edges: SurfaceEdge[] = edgeRows.map(row => ({
+      src: row.src,
+      dst: row.dst,
+      rel: row.rel,
+      createdAt: Number(row.created_at),
+    }))
     return { nodes, edges }
   }
   private migrateTaskCredentials() {
@@ -1178,37 +1189,27 @@ export class Store {
         graphId = ''
         taskKey = ''
       }
-      const scopeKey = projectId ? (taskKey ? `${projectId}:${taskKey}` : projectId) : 'global'
       const ts = Date.now()
-      const existingStmt = this.stmt('SELECT id,project_id,graph_id,task_key,source,verified_on,tried_by_scope,created_at FROM global_credentials WHERE username=? AND secret=?')
+      const existingStmt = this.stmt('SELECT id,project_id,graph_id,task_key,created_at FROM global_credentials WHERE username=? AND secret=?')
       const upsertStmt = this.stmt(`INSERT INTO global_credentials(id,project_id,graph_id,task_key,username,secret,kind,source,verified_on,tried_by_scope,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        VALUES (?,?,?,?,?,?,?,'','[]','{}',?,?)
         ON CONFLICT(username,secret) DO UPDATE SET
           project_id=CASE WHEN global_credentials.project_id='' THEN excluded.project_id ELSE global_credentials.project_id END,
           graph_id=CASE WHEN global_credentials.graph_id='' THEN excluded.graph_id ELSE global_credentials.graph_id END,
           task_key=CASE WHEN global_credentials.task_key='' THEN excluded.task_key ELSE global_credentials.task_key END,
           kind=excluded.kind,
-          source=CASE WHEN excluded.source<>'' THEN excluded.source ELSE global_credentials.source END,
-          verified_on=excluded.verified_on,
-          tried_by_scope=excluded.tried_by_scope,
           updated_at=excluded.updated_at`)
       const saved: TaskCredential[] = []
       for (const raw of items) {
         const clean = normalizeCredentialInput(raw)
-        const prev = existingStmt.get(clean.user, clean.secret) as { id: string; project_id: string; graph_id: string; task_key: string; source: string; verified_on: string; tried_by_scope: string; created_at: number } | undefined
+        const prev = existingStmt.get(clean.user, clean.secret) as { id: string; project_id: string; graph_id: string; task_key: string; created_at: number } | undefined
         const id = prev ? String(prev.id) : `cred_${randomUUID().replace(/-/g, '').slice(0, 12)}`
-        const prevVerified = prev ? JSON.parse(String(prev.verified_on || '[]')) as string[] : []
-        const prevTriedMap = prev ? JSON.parse(String(prev.tried_by_scope || '{}')) as Record<string, string[]> : {}
-        const verifiedOn = [...new Set([...prevVerified, ...clean.verifiedOn])].slice(0, 32)
-        const scopedTried = [...new Set([...(prevTriedMap[scopeKey] ?? []), ...clean.triedTargets])].slice(0, 32)
-        if (scopedTried.length) prevTriedMap[scopeKey] = scopedTried
         const createdAt = prev ? Number(prev.created_at) : ts
-        const source = clean.source || (prev ? String(prev.source) : '')
         const effProjectId = prev?.project_id || projectId
         const effGraphId = prev?.graph_id || graphId
         const effTaskKey = prev?.task_key || taskKey
-        upsertStmt.run(id, effProjectId, effGraphId, effTaskKey, clean.user, clean.secret, clean.kind, source, JSON.stringify(verifiedOn), JSON.stringify(prevTriedMap), createdAt, ts)
-        saved.push({ id, projectId: effProjectId, taskKey: effTaskKey, graphId: effGraphId, user: clean.user, secret: clean.secret, kind: clean.kind, source, verifiedOn, triedTargets: scopedTried, createdAt, updatedAt: ts })
+        upsertStmt.run(id, effProjectId, effGraphId, effTaskKey, clean.user, clean.secret, clean.kind, createdAt, ts)
+        saved.push({ id, projectId: effProjectId, taskKey: effTaskKey, graphId: effGraphId, user: clean.user, secret: clean.secret, kind: clean.kind, createdAt, updatedAt: ts })
       }
       return { saved, count: saved.length }
     })
@@ -1226,33 +1227,26 @@ export class Store {
     const resolvedGraphId = options?.graphId ?? this.graphScope
     const taskKey = options?.taskKey ?? (resolvedGraphId ? this.projectGraph(projectId, resolvedGraphId).taskKey ?? resolvedGraphId : undefined)
     if (scope === 'task' && !taskKey) return []
-    const scopeKey = taskKey ? `${projectId}:${taskKey}` : projectId
     const rows = scope === 'task'
-      ? this.stmt('SELECT * FROM global_credentials WHERE project_id=? AND task_key=? ORDER BY (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey!)
+      ? this.stmt('SELECT * FROM global_credentials WHERE project_id=? AND task_key=? ORDER BY updated_at DESC').all(projectId, taskKey!)
       : scope === 'project'
-        ? this.stmt('SELECT * FROM global_credentials WHERE project_id=? ORDER BY (task_key=?) DESC, (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey ?? '')
-        : this.stmt('SELECT * FROM global_credentials ORDER BY (project_id=? AND task_key=?) DESC, (project_id=?) DESC, (json_array_length(verified_on)>0) DESC, updated_at DESC').all(projectId, taskKey ?? '', projectId)
-    return (rows as Array<Record<string, unknown>>).map(row => {
-      const triedMap = JSON.parse(String(row.tried_by_scope ?? '{}')) as Record<string, string[]>
-      return {
-        id: String(row.id),
-        projectId: String(row.project_id ?? ''),
-        taskKey: String(row.task_key ?? ''),
-        graphId: String(row.graph_id ?? ''),
-        user: String(row.username ?? ''),
-        secret: String(row.secret),
-        kind: String(row.kind) as TaskCredential['kind'],
-        source: String(row.source ?? ''),
-        verifiedOn: JSON.parse(String(row.verified_on ?? '[]')),
-        triedTargets: triedMap[scopeKey] ?? [],
-        createdAt: Number(row.created_at),
-        updatedAt: Number(row.updated_at),
-      }
-    })
+        ? this.stmt("SELECT * FROM global_credentials WHERE project_id=? OR project_id='' ORDER BY (project_id=? AND task_key=?) DESC, (project_id=?) DESC, updated_at DESC").all(projectId, projectId, taskKey ?? '', projectId)
+        : this.stmt('SELECT * FROM global_credentials ORDER BY (project_id=? AND task_key=?) DESC, (project_id=?) DESC, updated_at DESC').all(projectId, taskKey ?? '', projectId)
+    return (rows as Array<Record<string, unknown>>).map(row => ({
+      id: String(row.id),
+      projectId: String(row.project_id ?? ''),
+      taskKey: String(row.task_key ?? ''),
+      graphId: String(row.graph_id ?? ''),
+      user: String(row.username ?? ''),
+      secret: String(row.secret),
+      kind: String(row.kind) as TaskCredential['kind'],
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    }))
   }
   listGlobalCredentials(filters?: { projectId?: string; kind?: CredentialKind; q?: string }): Array<TaskCredential & { projectTitle: string }> {
     const projectTitles = new Map(this.projects().map(p => [p.id, p.title]))
-    const rows = this.stmt('SELECT * FROM global_credentials ORDER BY (json_array_length(verified_on)>0) DESC, updated_at DESC').all() as Array<Record<string, unknown>>
+    const rows = this.stmt('SELECT * FROM global_credentials ORDER BY updated_at DESC').all() as Array<Record<string, unknown>>
     const q = filters?.q?.trim().toLowerCase() ?? ''
     const out: Array<TaskCredential & { projectTitle: string }> = []
     for (const row of rows) {
@@ -1260,12 +1254,9 @@ export class Store {
       const kind = String(row.kind) as CredentialKind
       if (filters?.projectId !== undefined && filters.projectId !== '' && projectId !== filters.projectId) continue
       if (filters?.kind && kind !== filters.kind) continue
-      const user = String(row.username ?? ''), secret = String(row.secret), source = String(row.source ?? ''), taskKey = String(row.task_key ?? '')
-      const verifiedOn = JSON.parse(String(row.verified_on ?? '[]')) as string[]
-      const triedMap = JSON.parse(String(row.tried_by_scope ?? '{}')) as Record<string, string[]>
-      const triedTargets = [...new Set(Object.values(triedMap).flat())]
+      const user = String(row.username ?? ''), secret = String(row.secret), taskKey = String(row.task_key ?? '')
       const projectTitle = projectId ? (projectTitles.get(projectId) ?? projectId) : '全局录入'
-      if (q && ![user, source, taskKey, projectTitle, ...verifiedOn, ...triedTargets].join(' ').toLowerCase().includes(q)) continue
+      if (q && ![user, secret, taskKey, projectTitle].join(' ').toLowerCase().includes(q)) continue
       out.push({
         id: String(row.id),
         projectId,
@@ -1275,9 +1266,6 @@ export class Store {
         user,
         secret,
         kind,
-        source,
-        verifiedOn,
-        triedTargets,
         createdAt: Number(row.created_at),
         updatedAt: Number(row.updated_at),
       })
@@ -1341,10 +1329,11 @@ export class Store {
       } else if (options.stepId) step = this.node<Step>(id, options.stepId, 'step')
       const evidence = options.evidence ?? []
       if (!Array.isArray(evidence) || evidence.some(e => !e || typeof e.description !== 'string' || !e.description.trim())) throw new HttpError(422, 'Invalid evidence')
+      const ingestFact = options.creator === SCAN_SUMMARY_CREATOR || options.creator === INERT_SCAN_CREATOR
       const fact: Fact = { id: this.next(id, 'fact', 'f'), projectId: id, kind: 'fact', title: options.title === undefined ? factTitle(description) : requiredText(options.title, 'title'), description, ...(options.doc ? { doc: options.doc } : {}),
-        stepId: step?.id ?? null, ...(options.runId?{producerRunId:options.runId}:{}),creator: options.creator ?? 'execute', evidence, createdAt: now() }
+        stepId: ingestFact ? null : step?.id ?? null, ...(options.runId?{producerRunId:options.runId}:{}),creator: options.creator ?? 'execute', evidence, createdAt: now() }
       this.saveNode(fact)
-      if (step) { step.factIds.push(fact.id); this.saveNode(step) }
+      if (step && !ingestFact) { step.factIds.push(fact.id); this.saveNode(step) }
       this.event(id, 'fact.added', fact, fact)
       this.pendingFacts.push(fact)
       return fact

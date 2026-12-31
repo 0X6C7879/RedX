@@ -44,17 +44,345 @@ const SURFACE_STATUS_MAP = Object.fromEntries(SURFACE_STATUS_LIST.map(item => [i
 const SURFACE_REL_COLORS = {
   contains: '#64748b',
   reaches: '#38bdf8',
+  routes: '#34d399',
+  resolves: '#c084fc',
   auth_to: '#fb923c',
   calls: '#a78bfa',
   reads_from: '#34d399',
   writes_to: '#f472b6',
+  links: '#94a3b8',
 };
-const SURFACE_PARTICLE_RELS = new Set(['reaches', 'auth_to']);
+const SURFACE_PARTICLE_RELS = new Set(['reaches', 'routes', 'auth_to']);
+const SURFACE_HOST_PREFIXES = new Set(['ip', 'host', 'subdomain', 'root_domain']);
 
 const fgsMotion = () => typeof matchMedia === 'function' ? !matchMedia('(prefers-reduced-motion: reduce)').matches : true;
 const fgsEaseOutBack = k => 1 + 2.70158 * (k - 1) ** 3 + 1.70158 * (k - 1) ** 2;
 
-/** Deterministic Fibonacci-sphere anchor for each prefix so edgeless nodes form non-overlapping star clusters. */
+function surfaceHandlePrefix(handle) {
+  const s = String(handle || '');
+  const idx = s.indexOf(':');
+  return idx > 0 ? s.slice(0, idx).toLowerCase() : 'other';
+}
+
+function surfaceIpv4ToInt(ip) {
+  const parts = String(ip || '').split('.');
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    out = ((out << 8) | n) >>> 0;
+  }
+  return out;
+}
+
+function surfaceIntToIpv4(n) {
+  return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+}
+
+function surfaceParseCidr(id) {
+  const m = String(id || '').match(/^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/);
+  if (!m) return null;
+  const ip = surfaceIpv4ToInt(m[1]);
+  const prefix = Number(m[2]);
+  if (ip === null || !(prefix >= 0 && prefix <= 32)) return null;
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  return { base: (ip & mask) >>> 0, mask };
+}
+
+function surfaceCanonicalHost(host) {
+  const trimmed = String(host || '').trim().toLowerCase().replace(/\.+$/, '');
+  return trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
+}
+
+function surfaceIpv6ToBigInt(raw) {
+  const addr = surfaceCanonicalHost(raw);
+  if (!addr || !addr.includes(':')) return null;
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (side, allowIpv4Tail) => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (allowIpv4Tail && i === tokens.length - 1 && tok.includes('.')) {
+        const v4 = surfaceIpv4ToInt(tok);
+        if (v4 === null) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+  let groups;
+  if (halves.length === 2) {
+    const left = parseSide(halves[0], false);
+    const right = parseSide(halves[1], true);
+    if (!left || !right || left.length + right.length >= 8) return null;
+    groups = [...left, ...new Array(8 - left.length - right.length).fill(0), ...right];
+  } else {
+    const parsed = parseSide(halves[0], true);
+    if (!parsed || parsed.length !== 8) return null;
+    groups = parsed;
+  }
+  let out = 0n;
+  for (const group of groups) out = (out << 16n) | BigInt(group);
+  return out;
+}
+
+function surfaceParseIpv6Cidr(id) {
+  const m = String(id || '').match(/^(.+)\/(\d{1,3})$/);
+  if (!m || surfaceIpv4ToInt(m[1]) !== null) return null;
+  const ip = surfaceIpv6ToBigInt(m[1]);
+  const prefix = Number(m[2]);
+  if (ip === null || !(prefix >= 0 && prefix <= 128)) return null;
+  const all = (1n << 128n) - 1n;
+  const mask = prefix === 0 ? 0n : (all << BigInt(128 - prefix)) & all;
+  return { base: ip & mask, mask };
+}
+
+function surfaceHostPortOf(handle) {
+  const s = String(handle || '');
+  const idx = s.indexOf(':');
+  if (idx <= 0) return null;
+  const prefix = s.slice(0, idx).toLowerCase();
+  const rest = s.slice(idx + 1);
+  if (SURFACE_HOST_PREFIXES.has(prefix)) return { host: surfaceCanonicalHost(rest) };
+  if (prefix === 'service') {
+    if (rest.startsWith('[')) {
+      const end = rest.indexOf(']');
+      if (end < 0) return null;
+      const pm = rest.slice(end + 1).match(/^:(\d+)/);
+      return { host: surfaceCanonicalHost(rest.slice(0, end + 1)), port: pm?.[1] };
+    }
+    const m = rest.match(/^([^:()\s]+)(?::(\d+))?/);
+    return m ? { host: surfaceCanonicalHost(m[1]), port: m[2] } : null;
+  }
+  if (prefix === 'endpoint') {
+    try {
+      const url = new URL(rest.replace(/^[A-Z]+\s+/, ''));
+      if (!url.hostname) return null;
+      const port = url.port || (url.protocol === 'https:' ? '443' : url.protocol === 'http:' ? '80' : undefined);
+      return { host: surfaceCanonicalHost(url.hostname), port };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function surfaceHostOf(handle) {
+  return surfaceHostPortOf(handle)?.host || null;
+}
+
+/**
+ * Enriches cloned 3D graph `{ nodes, links }` with inferred intranet topology structure:
+ * - inferred `cidr -> ip`, `ip -> service`, `service -> endpoint` links when no explicit link exists
+ * - virtual segment hubs for every inferred or explicit segment, including a single host
+ * - BFS hop-layer assignment (`hopLayer`) from `reaches`/`routes` so multi-layer networks spread left-to-right
+ * Never mutates the caller's `overviewData()` or `fgs.surface`.
+ */
+function build3dTopologyData(baseData) {
+  const nodes = baseData.nodes.map(n => ({ ...n }));
+  const links = baseData.links.map(l => ({ ...l }));
+  const nodeById = new Map(nodes.map(n => [n.id, n]));
+  const pairHasLink = new Set(links.flatMap(l => [`${l.src}\u0000${l.dst}`, `${l.dst}\u0000${l.src}`]));
+
+  const ipv4Cidrs = [];
+  const ipv6Cidrs = [];
+  const explicitCidrBySeg = new Map();
+  for (const n of nodes) {
+    if (n.prefix !== 'cidr') continue;
+    const segId = n.handle.slice(n.handle.indexOf(':') + 1);
+    explicitCidrBySeg.set(segId, n.handle);
+    const parsed4 = surfaceParseCidr(segId);
+    if (parsed4) ipv4Cidrs.push({ id: segId, handle: n.handle, ...parsed4 });
+    else {
+      const parsed6 = surfaceParseIpv6Cidr(segId);
+      if (parsed6) ipv6Cidrs.push({ id: segId, handle: n.handle, ...parsed6 });
+    }
+  }
+
+  const canon = new Map();
+  for (const l of links) {
+    if (l.rel !== 'resolves') continue;
+    const a = surfaceHostOf(l.src), b = surfaceHostOf(l.dst);
+    if (a && b && surfaceIpv4ToInt(a) !== null && surfaceIpv4ToInt(b) === null) canon.set(surfaceCanonicalHost(b), surfaceCanonicalHost(a));
+    else if (a && b && surfaceIpv4ToInt(b) !== null && surfaceIpv4ToInt(a) === null) canon.set(surfaceCanonicalHost(a), surfaceCanonicalHost(b));
+  }
+  const hostKey = h => {
+    const key = surfaceCanonicalHost(h);
+    return canon.get(key) || key;
+  };
+
+  const explicitHostSeg = new Map();
+  for (const l of links) {
+    if (l.rel !== 'contains' || surfaceHandlePrefix(l.src) !== 'cidr') continue;
+    const host = surfaceHostOf(l.dst);
+    if (!host) continue;
+    const key = hostKey(host);
+    if (!explicitHostSeg.has(key)) explicitHostSeg.set(key, l.src.slice(l.src.indexOf(':') + 1));
+  }
+
+  const segmentOf = host => {
+    const key = hostKey(host);
+    if (explicitHostSeg.has(key)) return explicitHostSeg.get(key);
+    const n = surfaceIpv4ToInt(key);
+    if (n !== null) {
+      let best = null;
+      for (const c of ipv4Cidrs) {
+        if (((n & c.mask) >>> 0) === c.base && (!best || c.mask > best.mask)) best = c;
+      }
+      return best ? best.id : `${surfaceIntToIpv4((n & 0xffffff00) >>> 0)}/24`;
+    }
+    const n6 = surfaceIpv6ToBigInt(key);
+    if (n6 !== null) {
+      let best = null;
+      for (const c of ipv6Cidrs) {
+        if ((n6 & c.mask) === c.base && (!best || c.mask > best.mask)) best = c;
+      }
+      if (best) return best.id;
+    }
+    return null;
+  };
+
+  const primaryHostAnchor = new Map();
+  const serviceByHostPort = new Map();
+  const hostsBySeg = new Map();
+
+  for (const n of nodes) {
+    if (n.prefix === 'cidr') {
+      n.segment = n.handle.slice(n.handle.indexOf(':') + 1);
+      n.clusterKey = `seg:${n.segment}`;
+      continue;
+    }
+    const hp = surfaceHostPortOf(n.handle);
+    if (!hp) continue;
+    const key = hostKey(hp.host);
+    const seg = segmentOf(key);
+    if (seg) {
+      n.segment = seg;
+      n.clusterKey = `seg:${seg}`;
+    }
+    if (SURFACE_HOST_PREFIXES.has(n.prefix)) {
+      if (!primaryHostAnchor.has(key) || n.prefix === 'ip') primaryHostAnchor.set(key, n.handle);
+      if (seg) {
+        const list = hostsBySeg.get(seg) || [];
+        list.push(n.handle);
+        hostsBySeg.set(seg, list);
+      }
+    } else if (n.prefix === 'service' && hp.port) {
+      serviceByHostPort.set(`${key}\u0000${hp.port}`, n.handle);
+    }
+  }
+
+  const addInferredLink = (src, dst) => {
+    if (!src || !dst || src === dst || pairHasLink.has(`${src}\u0000${dst}`)) return;
+    pairHasLink.add(`${src}\u0000${dst}`);
+    pairHasLink.add(`${dst}\u0000${src}`);
+    links.push({
+      id: `${src}\u0000${dst}\u0000inferred`,
+      source: src,
+      target: dst,
+      src,
+      dst,
+      rel: 'contains',
+      inferred: true,
+    });
+    const sn = nodeById.get(src), dn = nodeById.get(dst);
+    if (sn) sn.degree = (sn.degree || 0) + 1;
+    if (dn) dn.degree = (dn.degree || 0) + 1;
+  };
+
+  // Virtual segment hub for every grouped segment, including a single host, unless an explicit cidr: node already exists.
+  for (const [seg, hostHandles] of hostsBySeg) {
+    let hub = explicitCidrBySeg.get(seg);
+    if (!hub && hostHandles.length >= 1) {
+      hub = `__seg__:${seg}`;
+      const vnode = {
+        id: hub,
+        handle: seg,
+        status: 'discovered',
+        prefix: 'cidr',
+        note: `${hostHandles.length} 台主机（自动归段）`,
+        segment: seg,
+        clusterKey: `seg:${seg}`,
+        degree: 0,
+        color: '#38bdf8',
+        radius: 5.0,
+        virtual: true,
+      };
+      nodes.push(vnode);
+      nodeById.set(hub, vnode);
+    }
+    if (hub) {
+      for (const h of hostHandles) addInferredLink(hub, h);
+    }
+  }
+
+  // Infer ip -> service and service -> endpoint links when the model skipped `contains`.
+  for (const n of nodes) {
+    if (n.virtual) continue;
+    const hp = surfaceHostPortOf(n.handle);
+    if (!hp) continue;
+    const key = hostKey(hp.host);
+    if (n.prefix === 'service') {
+      const hostHandle = primaryHostAnchor.get(key);
+      if (hostHandle) addInferredLink(hostHandle, n.handle);
+      else if (n.segment && explicitCidrBySeg.has(n.segment)) addInferredLink(explicitCidrBySeg.get(n.segment), n.handle);
+    } else if (n.prefix === 'endpoint') {
+      const svcHandle = hp.port ? serviceByHostPort.get(`${key}\u0000${hp.port}`) : null;
+      const parent = svcHandle || primaryHostAnchor.get(key);
+      if (parent) addInferredLink(parent, n.handle);
+    }
+  }
+
+  // Compute BFS hop layers across segments from `reaches` / `routes`.
+  const segInbound = new Map();
+  const segOutbound = new Map();
+  const segOfNode = h => {
+    const n = nodeById.get(h);
+    if (n?.segment) return n.segment;
+    if (surfaceHandlePrefix(h) === 'cidr') return h.slice(h.indexOf(':') + 1);
+    const host = surfaceHostOf(h);
+    return host ? segmentOf(host) : null;
+  };
+  for (const l of links) {
+    if (l.rel !== 'reaches' && l.rel !== 'routes') continue;
+    const from = segOfNode(l.src), to = segOfNode(l.dst);
+    if (!from || !to || from === to) continue;
+    const out = segOutbound.get(from) || new Set(); out.add(to); segOutbound.set(from, out);
+    const inc = segInbound.get(to) || new Set(); inc.add(from); segInbound.set(to, inc);
+  }
+  const allSegs = [...new Set(nodes.map(n => n.segment).filter(Boolean))].sort();
+  const segLayer = new Map();
+  const roots = allSegs.filter(s => !(segInbound.get(s)?.size));
+  const queue = roots.length ? [...roots] : (allSegs.length ? [allSegs[0]] : []);
+  for (const r of queue) segLayer.set(r, 0);
+  while (queue.length) {
+    const cur = queue.shift();
+    const next = (segLayer.get(cur) ?? 0) + 1;
+    for (const nxt of segOutbound.get(cur) || []) {
+      if (!segLayer.has(nxt)) { segLayer.set(nxt, next); queue.push(nxt); }
+    }
+  }
+  for (const s of allSegs) if (!segLayer.has(s)) segLayer.set(s, 0);
+  const maxLayer = allSegs.length ? Math.max(...allSegs.map(s => segLayer.get(s) ?? 0)) : 0;
+  for (const n of nodes) {
+    if (n.segment && segLayer.has(n.segment)) {
+      n.hopLayer = segLayer.get(n.segment);
+      n.maxHopLayer = maxLayer;
+    }
+  }
+  return { nodes, links, segmentCount: allSegs.length };
+}
+
+/** Deterministic Fibonacci-sphere anchor for each cluster key so edgeless nodes form non-overlapping star clusters. */
 function surfacePrefixAnchor(prefix, sortedPrefixes, radius = 95) {
   const count = sortedPrefixes.length;
   if (count <= 1) return { x: 0, y: 0, z: 0 };
@@ -70,15 +398,20 @@ function surfacePrefixAnchor(prefix, sortedPrefixes, radius = 95) {
   };
 }
 
-/** Custom 3D force: pulls isolated (degree === 0) nodes gently toward their prefix cluster anchor. */
+/** Custom 3D force: pulls isolated (degree === 0) nodes toward their segment/prefix cluster anchor, and gently layers multi-hop segments along X. */
 function createPrefixClusterForce(strength = 0.08, radius = 95) {
   let nodes = [];
   let anchors = new Map();
+  const keyOf = node => node.clusterKey || node.prefix || 'other';
   function force(alpha) {
     const k = strength * alpha;
     for (const node of nodes) {
+      if (Number.isFinite(node.hopLayer) && node.maxHopLayer > 0) {
+        const targetX = (node.hopLayer - node.maxHopLayer / 2) * 115;
+        node.vx = (node.vx || 0) + (targetX - (node.x || 0)) * (0.045 * alpha);
+      }
       if (node.degree > 0) continue;
-      const anchor = anchors.get(node.prefix || 'other');
+      const anchor = anchors.get(keyOf(node));
       if (!anchor) continue;
       node.vx = (node.vx || 0) + (anchor.x - (node.x || 0)) * k;
       node.vy = (node.vy || 0) + (anchor.y - (node.y || 0)) * k;
@@ -87,8 +420,8 @@ function createPrefixClusterForce(strength = 0.08, radius = 95) {
   }
   force.initialize = (nextNodes) => {
     nodes = nextNodes || [];
-    const prefixes = [...new Set(nodes.map(n => n.prefix || 'other'))].sort();
-    anchors = new Map(prefixes.map(p => [p, surfacePrefixAnchor(p, prefixes, radius)]));
+    const keys = [...new Set(nodes.map(keyOf))].sort();
+    anchors = new Map(keys.map(p => [p, surfacePrefixAnchor(p, keys, radius)]));
   };
   return force;
 }
@@ -142,35 +475,49 @@ function surfaceShortHandle(handle, max = 38) {
   return s.slice(0, max - 1) + '…';
 }
 
+function fgsNodeGeometry(prefix, radius, geometries) {
+  const shape = prefix === 'cidr' ? 'cidr' : prefix === 'pivot' ? 'pivot' : prefix === 'service' ? 'service' : 'sphere';
+  const key = `${shape}:${radius}`;
+  if (geometries.has(key)) return geometries.get(key);
+  let geom;
+  if (shape === 'cidr') geom = new THREE.OctahedronGeometry(radius * 1.35, 0);
+  else if (shape === 'pivot') geom = new THREE.OctahedronGeometry(radius * 1.15, 0);
+  else if (shape === 'service') geom = new THREE.BoxGeometry(radius * 1.55, radius * 1.55, radius * 1.55);
+  else geom = new THREE.SphereGeometry(radius, 36, 24);
+  geometries.set(key, geom);
+  return geom;
+}
+
 function fgsNodeObject(node, geometries) {
   const meta = SURFACE_STATUS_MAP[node.status] || SURFACE_STATUS_LIST[0];
   const radius = node.radius ?? meta.radius;
   const color = new THREE.Color(node.color || meta.color);
   const group = new THREE.Group();
-  if (!geometries.has(radius)) geometries.set(radius, new THREE.SphereGeometry(radius, 36, 24));
   const isMuted = node.status === 'done' || node.status === 'invalid';
   const isHit = node.status === 'hit';
   const core = new THREE.Mesh(
-    geometries.get(radius),
-    new THREE.MeshPhysicalMaterial({
-      color,
-      roughness: isMuted ? .65 : .36,
-      metalness: .04,
-      clearcoat: isMuted ? .2 : .6,
-      clearcoatRoughness: .26,
-      sheen: isMuted ? .3 : 1,
-      sheenColor: color,
-      sheenRoughness: .35,
-      emissive: color,
-      emissiveIntensity: isHit ? .42 : isMuted ? .08 : .22,
-    }),
+    fgsNodeGeometry(node.prefix, radius, geometries),
+    node.virtual
+      ? new THREE.MeshBasicMaterial({ color, wireframe: true, transparent: true, opacity: .62 })
+      : new THREE.MeshPhysicalMaterial({
+        color,
+        roughness: isMuted ? .65 : .36,
+        metalness: .04,
+        clearcoat: isMuted ? .2 : .6,
+        clearcoatRoughness: .26,
+        sheen: isMuted ? .3 : 1,
+        sheenColor: color,
+        sheenRoughness: .35,
+        emissive: color,
+        emissiveIntensity: isHit ? .42 : isMuted ? .08 : .22,
+      }),
   );
   const ring = new THREE.Sprite(new THREE.SpriteMaterial({ map: fgsRingTexture(), transparent: true, opacity: .95, depthWrite: false }));
   ring.scale.setScalar(radius * 3.3);
   ring.visible = false;
   group.add(core, ring);
 
-  const label = fgsLabelSprite(surfaceShortHandle(node.handle || node.id), isMuted);
+  const label = fgsLabelSprite(surfaceShortHandle(node.handle || node.id), isMuted || node.virtual);
   label.position.set(0, -(radius + 4.8), 0);
   group.add(label);
 
@@ -183,8 +530,8 @@ function fgsNodeObject(node, geometries) {
     selected: false,
     scale: 1,
     targetScale: 1,
-    live: node.status === 'in_progress',
-    hit: isHit,
+    live: !node.virtual && node.status === 'in_progress',
+    hit: !node.virtual && isHit,
   };
   core.onBeforeRender = () => {
     const now = performance.now(), grow = motion ? Math.min(1, (now - born) / 650) : 1;
@@ -195,6 +542,7 @@ function fgsNodeObject(node, geometries) {
       ring.material.opacity = .8 + .2 * wave;
       ring.scale.setScalar(radius * 3.3 * (1 + .05 * wave));
     }
+    if (node.virtual) return;
     if (parts.live && motion) {
       core.material.emissiveIntensity = .32 + .26 * Math.sin(now / 380 + phase);
     } else if (parts.hit && motion) {
@@ -206,7 +554,14 @@ function fgsNodeObject(node, geometries) {
   return group;
 }
 
-window.redxSurfaceHelpers = { surfacePrefixAnchor, createPrefixClusterForce, surfaceShortHandle, SURFACE_STATUS_LIST, SURFACE_REL_COLORS };
+window.redxSurfaceHelpers = {
+  surfacePrefixAnchor,
+  createPrefixClusterForce,
+  surfaceShortHandle,
+  build3dTopologyData,
+  SURFACE_STATUS_LIST,
+  SURFACE_REL_COLORS,
+};
 
 window.redxOverview = {
   overviewQuery: '',
@@ -247,6 +602,7 @@ window.redxOverview = {
       status: node.status,
       statusLabel: meta.label,
       color: meta.color,
+      note: node.note || '',
       incoming: edges.filter(e => e.dst === handle).map(e => ({ src: e.src, rel: e.rel })),
       outgoing: edges.filter(e => e.src === handle).map(e => ({ dst: e.dst, rel: e.rel })),
       updatedAt: node.updatedAt,
@@ -271,11 +627,19 @@ window.redxOverview = {
     return {
       nodes: visibleNodes.map(node => {
         const meta = SURFACE_STATUS_MAP[node.status] || SURFACE_STATUS_LIST[0];
+        const prefix = node.prefix || surfaceHandlePrefix(node.handle);
+        const host = surfaceHostOf(node.handle);
+        const v4 = host ? surfaceIpv4ToInt(host) : null;
+        const clusterKey = prefix === 'cidr'
+          ? `seg:${node.handle.slice(node.handle.indexOf(':') + 1)}`
+          : v4 !== null ? `seg:${surfaceIntToIpv4((v4 & 0xffffff00) >>> 0)}/24` : prefix;
         return {
           id: node.handle,
           handle: node.handle,
           status: node.status,
-          prefix: node.prefix || 'other',
+          prefix,
+          note: node.note || '',
+          clusterKey,
           updatedAt: node.updatedAt,
           degree: degree.get(node.handle) || 0,
           color: meta.color,
@@ -299,7 +663,7 @@ window.redxOverview = {
     if (!query) return [];
     const nodes = this.fgs?.surface?.nodes || [];
     return nodes
-      .filter(node => `${node.handle} ${node.prefix || ''} ${node.status || ''}`.toLowerCase().includes(query))
+      .filter(node => `${node.handle} ${node.note || ''} ${node.prefix || ''} ${node.status || ''}`.toLowerCase().includes(query))
       .slice(0, 8);
   },
   overviewLabel(text) {
@@ -331,24 +695,28 @@ window.redxOverview = {
       fgsOverview.fitPending = true;
       graph.backgroundColor('rgba(0,0,0,0)')
         .showNavInfo(false)
-        .nodeLabel(node => this.overviewLabel(`${node.handle}\n${this.surfaceStatusLabel(node.status)} · ${node.prefix}`))
-        .linkColor(link => SURFACE_REL_COLORS[link.rel] || '#7c8ba1')
-        .linkOpacity(link => link.rel === 'contains' ? 0.35 : 0.8)
-        .linkWidth(link => link.rel === 'contains' ? 0.4 : SURFACE_PARTICLE_RELS.has(link.rel) ? 1.1 : 0.7)
-        .linkCurvature(link => link.rel === 'contains' ? 0.04 : 0.12)
-        .linkDirectionalArrowLength(3.2)
+        .nodeLabel(node => this.overviewLabel(
+          node.virtual
+            ? `${node.handle}\n${node.note}`
+            : `${node.handle}\n${this.surfaceStatusLabel(node.status)} · ${node.prefix}${node.note ? `\n${node.note}` : ''}`,
+        ))
+        .linkColor(link => link.inferred ? '#475569' : (SURFACE_REL_COLORS[link.rel] || '#7c8ba1'))
+        .linkOpacity(link => link.inferred ? 0.24 : link.rel === 'contains' ? 0.38 : 0.82)
+        .linkWidth(link => link.inferred ? 0.3 : link.rel === 'contains' ? 0.45 : SURFACE_PARTICLE_RELS.has(link.rel) ? 1.15 : 0.7)
+        .linkCurvature(link => link.inferred || link.rel === 'contains' ? 0.04 : 0.14)
+        .linkDirectionalArrowLength(link => link.inferred ? 0 : 3.2)
         .linkDirectionalArrowRelPos(0.88)
-        .linkDirectionalParticles(link => SURFACE_PARTICLE_RELS.has(link.rel) ? 3 : 0)
+        .linkDirectionalParticles(link => !link.inferred && SURFACE_PARTICLE_RELS.has(link.rel) ? 3 : 0)
         .linkDirectionalParticleWidth(1.5)
         .linkDirectionalParticleSpeed(0.006)
-        .linkLabel(link => this.overviewLabel(`${link.rel}\n${link.src} → ${link.dst}`))
+        .linkLabel(link => link.inferred ? null : this.overviewLabel(`${link.rel}\n${link.src} → ${link.dst}`))
         .d3Force('prefixCluster', createPrefixClusterForce())
         .d3Force('charge').strength(-75);
-      graph.d3Force('link').distance(link => link.rel === 'contains' ? 28 : 44);
+      graph.d3Force('link').distance(link => link.inferred || link.rel === 'contains' ? 28 : 48);
       graph.cooldownTicks(this.overviewFrozen ? 0 : 120)
-        .onNodeClick(node => this.focusOverviewNode(node.handle || node.id))
+        .onNodeClick(node => { if (!node.virtual) this.focusOverviewNode(node.handle || node.id); })
         .onBackgroundClick(() => this.clearSurfaceFocus())
-        .onNodeHover(node => { container.style.cursor = node ? 'pointer' : ''; })
+        .onNodeHover(node => { container.style.cursor = node && !node.virtual ? 'pointer' : ''; })
         .onEngineStop(() => {
           if (fgsOverview.fitPending) { fgsOverview.fitPending = false; graph.zoomToFit(450, 64); }
         });
@@ -367,10 +735,10 @@ window.redxOverview = {
       });
       fgsOverview.observer.observe(container);
     }
-    const graph = fgsOverview.graph, data = this.overviewData();
+    const graph = fgsOverview.graph, data = build3dTopologyData(this.overviewData());
     const signature = JSON.stringify([
-      data.nodes.map(node => [node.handle, node.status, node.prefix, node.degree]),
-      data.links.map(link => [link.src, link.dst, link.rel]),
+      data.nodes.map(node => [node.id, node.status, node.prefix, node.note, node.degree, node.hopLayer ?? -1]),
+      data.links.map(link => [link.src, link.dst, link.rel, !!link.inferred]),
     ]);
     if (signature !== fgsOverview.signature) {
       const previous = new Map(graph.graphData().nodes.map(node => [node.id, node]));
@@ -402,8 +770,8 @@ window.redxOverview = {
     }
     const touches = link => !!selectedHandle && (link.src === selectedHandle || link.dst === selectedHandle);
     graph
-      .linkWidth(link => touches(link) ? 1.5 : link.rel === 'contains' ? 0.4 : SURFACE_PARTICLE_RELS.has(link.rel) ? 1.1 : 0.7)
-      .linkDirectionalParticles(link => touches(link) ? 3 : SURFACE_PARTICLE_RELS.has(link.rel) ? 3 : 0);
+      .linkWidth(link => touches(link) ? 1.5 : link.inferred ? 0.3 : link.rel === 'contains' ? 0.45 : SURFACE_PARTICLE_RELS.has(link.rel) ? 1.15 : 0.7)
+      .linkDirectionalParticles(link => touches(link) && !link.inferred ? 3 : !link.inferred && SURFACE_PARTICLE_RELS.has(link.rel) ? 3 : 0);
   },
   focusOverviewNode(handle) {
     const focus = this.surfaceFocusOf(handle);

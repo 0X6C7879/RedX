@@ -12,10 +12,10 @@ allowed-tools:
 
 Prefer `leanrea` when available. Do not reinstall Ghidra/Java during evaluation. Read exported outputs before citing as verified Fact.
 
-## Usage
+## Usage (resolve `scripts/` against this skill's base directory from `<skill_resources>`)
 
 ```bash
-{baseDir}/scripts/ghidra-analyze.sh [options] <binary>
+scripts/ghidra-analyze.sh [options] <binary>
 ```
 
 Options: `-o <dir>` output dir (default `.`), `-s <script>` post-script (repeatable), `-a <args>` args for last script, `--script-path <dir>`, `-p <processor>` arch ID, `-c <cspec>` (`gcc`|`windows`), `--no-analysis` skip auto-analysis (fast symbols/functions), `--timeout <sec>`, `--keep-project`, `--project-dir <dir>` (default `/tmp`), `--project-name <name>`, `-v`.
@@ -26,9 +26,9 @@ Options: `-o <dir>` output dir (default `.`), `-s <script>` post-script (repeata
 |---|---|
 | `ExportAll.java` | `{name}_summary.txt`, `{name}_decompiled.c`, `{name}_functions.json`, `{name}_strings.txt`, `{name}_interesting.txt` (no calls/symbols) |
 | `ExportDecompiled.java` | `{name}_decompiled.c` |
-| `ExportFunctions.java` | `{name}_functions.json` (can feed `ingest_scan` `ghidra-json`) |
+| `ExportFunctions.java` | `{name}_functions.json` (can feed `ingest_scan` `ghidra-json`; ingest writes only `bin:` plus a function-count note) |
 | `ExportStrings.java` | `{name}_strings.json` |
-| `ExportCalls.java` | `{name}_calls.json` (can feed `ingest_scan` `ghidra-json`) |
+| `ExportCalls.java` | `{name}_calls.json` (can feed `ingest_scan` `ghidra-json`; ingest writes only `bin:` plus a function-count note. Mark interesting `fn:` nodes yourself) |
 | `ExportSymbols.java` | `{name}_symbols.json` |
 
 ## Processor IDs (`-p`)
@@ -40,5 +40,5 @@ Options: `-o <dir>` output dir (default `.`), `-s <script>` post-script (repeata
 
 ## Troubleshooting
 
-- Locate Ghidra: `{baseDir}/scripts/find-ghidra.sh` or set `GHIDRA_HOME=/path/to/ghidra`.
+- Locate Ghidra: `scripts/find-ghidra.sh` or set `GHIDRA_HOME=/path/to/ghidra`.
 - OOM: `export MAXMEM=4G`. Slow binary: pass `--timeout 300` or `--no-analysis`.

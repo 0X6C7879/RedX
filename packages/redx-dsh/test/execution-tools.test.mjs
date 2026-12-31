@@ -14,7 +14,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
 import { load } from '../lib/loader.js'
-import { mountExecutionTools, toolsSectionText } from '../lib/execution-tools.js'
+import { mountCommanderShell, mountExecutionTools, toolsSectionText } from '../lib/execution-tools.js'
 import * as credentials from '../lib/credentials.js'
 import * as attachment from '../lib/attachment.js'
 import * as fileReferences from '../lib/file-references.js'
@@ -395,11 +395,18 @@ test('host capability modules publish their DSH services', async (t) => {
   assert.equal(host.get('ptcRuntime'), undefined, 'PTC runtime must not mount')
 })
 
-test('offline assets report existing environment overrides and never expose unrelated environment', () => {
+test('offline assets report populated directories only, honor env overrides, and omit ligolo', () => {
  const cwd=scratch('assets'), previous=process.env.REDX_WORDLISTS_DIR
  try {
   const override=path.join(cwd,'{{literal}} 中文');mkdirSync(override)
+  const emptyPayloads=path.join(cwd,'payloads');mkdirSync(emptyPayloads)
+  const binDir=path.join(cwd,'bin');mkdirSync(binDir);writeFileSync(path.join(binDir,'fscan'),'bin')
   process.env.REDX_WORDLISTS_DIR=override
+  assert.ok(!toolsSectionText(cwd).includes('REDX_WORDLISTS_DIR'), 'empty override directory must not be advertised')
+  assert.ok(!toolsSectionText(cwd).includes('REDX_PAYLOADS_DIR'), 'empty payloads directory must not be advertised')
+  assert.ok(toolsSectionText(cwd).includes('REDX_TOOLS_BIN'))
+  assert.doesNotMatch(toolsSectionText(cwd), /ligolo/i)
+  writeFileSync(path.join(override,'words.txt'),'admin\n')
   const text=toolsSectionText(cwd)
   assert.ok(text.includes(`$REDX_WORDLISTS_DIR（${override}`))
   assert.ok(!text.includes('REDX_PAYLOADS_DIR'))
@@ -407,6 +414,32 @@ test('offline assets report existing environment overrides and never expose unre
   process.env.REDX_WORDLISTS_DIR=path.join(cwd,'absent')
   assert.ok(!toolsSectionText(cwd).includes('REDX_WORDLISTS_DIR'))
  } finally {if(previous===undefined)delete process.env.REDX_WORDLISTS_DIR;else process.env.REDX_WORDLISTS_DIR=previous;rmSync(cwd,{recursive:true,force:true})}
+})
+
+test('mountCommanderShell exposes only shell and read without write/edit/skills or available_skills', async (t) => {
+  const host = await createHost()
+  t.after(async () => { await host.fiber.dispose() })
+  const { SessionId } = await load(`${VENDOR}/core/session/lib/index.js`)
+  const cwd = scratch('commander-shell')
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const handle = await withTimeout(host.agents.create({
+    sessionId: SessionId(randomUUID()),
+    meta: { cwd },
+    agentOptions: { provider: 'fixture', model: 'fixture' },
+    setup: async scoped => {
+      scoped.tools.restrict({ allow: [] })
+      await mountCommanderShell(scoped, { cwd })
+    },
+  }), 'commander shell mount')
+  t.after(async () => { await handle.dispose() })
+  const names = host.tools.getAll(handle.agent).map(tool => tool.name).sort()
+  assert.deepEqual(names, [shellName, 'read'].sort())
+  const assembled = await host.systemPrompt.assemble({ scope: handle.agent })
+  const promptText = [
+    ...assembled.sections.map(s => s.text),
+    ...(assembled.reminders ?? []).map(r => r.text ?? ''),
+  ].join('\n')
+  assert.doesNotMatch(promptText, /available_skills|离线安全资产/)
 })
 
 
@@ -475,7 +508,7 @@ test('platform family Schemas are scoped to General/Soldier and never become glo
   }
 })
 
-test('standard worker and benchmark soldier share all skills while planners have no skill tool', async t => {
+test('standard worker and benchmark soldier share general skills while tsecbench-api stays benchmark-only and planners have no skill tool', async t => {
   const host = await createHost(); t.after(() => host.fiber.dispose())
   const { SessionId } = await load(`${VENDOR}/core/session/lib/index.js`)
   const skillsDir = scratch('mode-skills')
@@ -504,9 +537,15 @@ test('standard worker and benchmark soldier share all skills while planners have
     }
     assert.ok(skillTool, `${type} must have skill tool`)
     const execCtx = { agent: handle.agent, signal: new AbortController().signal }
-    for (const name of ['api-testing', 'tsecbench-api', 'shared-web']) {
+    for (const name of ['api-testing', 'shared-web']) {
       const result = await skillTool.execute({ name }, execCtx)
       assert.equal(result.name, name)
+    }
+    if (type === 'soldier') {
+      const result = await skillTool.execute({ name: 'tsecbench-api' }, execCtx)
+      assert.equal(result.name, 'tsecbench-api')
+    } else {
+      await assert.rejects(() => skillTool.execute({ name: 'tsecbench-api' }, execCtx), /unknown or no longer available/)
     }
   }
 })

@@ -404,6 +404,20 @@ check_all() {
     else
         log_warn "Ligolo-ng binaries → NOT FOUND"; ((missing++))
     fi
+    local privesc_count
+    privesc_count=$(find "$BIN_DIR" \( -name "linpeas.sh" -o -name "les.sh" -o -name "pspy*" -o -name "winPEAS*" -o -name "PrivescCheck.ps1" \) -size +1k 2>/dev/null | wc -l | tr -d ' ')
+    if [[ "$privesc_count" -gt 0 ]]; then
+        log_ok "Privesc enumerators ($privesc_count: linpeas/les/pspy/winPEAS/PrivescCheck)"; ((found++))
+    else
+        log_warn "Privesc enumerators → NOT FOUND"; ((missing++))
+    fi
+    local fscan_count
+    fscan_count=$(find "$BIN_DIR" -name "fscan*" -size +1k 2>/dev/null | wc -l | tr -d ' ')
+    if [[ "$fscan_count" -gt 0 ]]; then
+        log_ok "fscan binaries ($fscan_count variants)"; ((found++))
+    else
+        log_warn "fscan binaries → NOT FOUND"; ((missing++))
+    fi
 
     printf "\n==========================================\n"
     printf "  Found: %d  |  Missing: %d\n" "$found" "$missing"
@@ -799,6 +813,51 @@ install_portable_binaries() {
         log_skip "plink.exe already exists"
     fi
 
+    # ── Privilege-escalation enumeration (uploaded to target, run on the foothold) ──
+    # Linux: linpeas.sh + linux-exploit-suggester.sh are arch-agnostic bash; pspy ships per-arch.
+    download_if_missing "${BIN_DIR}/linpeas.sh" \
+        "https://github.com/carlospolop/PEASS-ng/releases/latest/download/linpeas.sh" "linpeas.sh"
+    download_if_missing "${BIN_DIR}/les.sh" \
+        "https://raw.githubusercontent.com/The-Z-Labs/linux-exploit-suggester/master/linux-exploit-suggester.sh" "linux-exploit-suggester.sh"
+    for v in pspy32 pspy64 pspy32s pspy64s; do
+        download_if_missing "${BIN_DIR}/${v}" \
+            "https://github.com/DominicBreuker/pspy/releases/download/v1.2.1/${v}" "${v}"
+    done
+    # Windows: winPEAS per-arch exe + .bat fallback (no .NET); PrivescCheck.ps1 is pure PowerShell.
+    for a in winPEASx64.exe winPEASx86.exe winPEASany.exe winPEAS.bat; do
+        download_if_missing "${BIN_DIR}/${a}" \
+            "https://github.com/carlospolop/PEASS-ng/releases/latest/download/${a}" "${a}"
+    done
+    download_if_missing "${BIN_DIR}/PrivescCheck.ps1" \
+        "https://github.com/itm4n/PrivescCheck/releases/latest/download/PrivescCheck.ps1" "PrivescCheck.ps1"
+    # Make the Linux enumerators executable for direct upload+run
+    for f in linpeas.sh les.sh pspy32 pspy64 pspy32s pspy64s; do
+        [[ -f "${BIN_DIR}/${f}" ]] && chmod +x "${BIN_DIR}/${f}" 2>/dev/null || true
+    done
+
+    # ── Intranet all-in-one scanner: fscan (local host + Linux/Windows upload variants) ──
+    local fscan_ver="2.2.4"
+    local fscan_base="https://github.com/shadow1ng/fscan/releases/download/v${fscan_ver}"
+    local fscan_os="$BIN_OS"
+    [[ "$fscan_os" == "darwin" ]] && fscan_os="mac"
+    local fscan_arch="$BIN_ARCH"
+    case "$fscan_arch" in
+        amd64) fscan_arch="x64" ;;
+        386)   fscan_arch="x32" ;;
+    esac
+    download_if_missing "${BIN_DIR}/fscan${ext}" \
+        "${fscan_base}/fscan_${fscan_ver}_${fscan_os}_${fscan_arch}${ext}" "fscan (${fscan_os}_${fscan_arch})"
+    [[ -f "${BIN_DIR}/fscan${ext}" ]] && chmod +x "${BIN_DIR}/fscan${ext}" 2>/dev/null || true
+    for v in linux_x64 linux_arm64 linux_x32; do
+        download_if_missing "${BIN_DIR}/fscan_${v}" \
+            "${fscan_base}/fscan_${fscan_ver}_${v}" "fscan_${v}"
+        [[ -f "${BIN_DIR}/fscan_${v}" ]] && chmod +x "${BIN_DIR}/fscan_${v}" 2>/dev/null || true
+    done
+    for v in windows_x64.exe windows_x32.exe; do
+        download_if_missing "${BIN_DIR}/fscan_${v}" \
+            "${fscan_base}/fscan_${fscan_ver}_${v}" "fscan_${v}"
+    done
+
     log_ok "Portable binaries done."
 }
 
@@ -858,7 +917,7 @@ post_install() {
     printf "  RedX Tools Installation Complete\n"
     printf "==========================================\n\n"
     printf "  Directory layout:\n"
-    printf "    tools/bin/          Portable binaries (chisel, ligolo-ng, plink)\n"
+    printf "    tools/bin/          Portable binaries (chisel, ligolo-ng, plink, fscan, linpeas/les/pspy/winPEAS/PrivescCheck)\n"
     printf "    tools/wordlists/    SecLists, nuclei-templates\n"
     printf "    tools/payloads/     PayloadsAllTheThings\n"
     printf "    tools/poc/          pwntools tutorials\n\n"

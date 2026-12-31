@@ -22,20 +22,20 @@ type Tool = {name:string;description:string;parameters:any;timeoutMs?:number;isC
 /** Short per-action texts; an action absent here shows its own tool description, for contracts that must reach the model or differ by role. */
 const actionDescriptions: Record<string, Record<string, string>> = {
   webshell_manage: { test: '探测端点', register: '共享已验证配置' },
-  c2_manage: { listener: '建监听', session: '建直连会话', credential: '存凭据', profile: '存流量配置', kinds: '列监听类型' },
+  c2_manage: { listener: '建监听', session: '建直连会话', credential: '存凭据', profile: '存流量配置', kinds: '列 listener 兼容的 oneliner 类型' },
   c2_payload: { oneliner: '生成命令', build: '编译 Go beacon', external: '生成外部 Payload' },
-  fgs_query: { overview: '无 id 读 title 索引，有 id 读摘要(detail=doc 展开引用)', changes: '节点增量', surface: '卡住时回看攻击面图(五态)', credentials: '查已存明文凭据库' },
-  fgs_publish: { fact: '增量确证(含带条件否定，非工具故障)', finding: '本目标已验证漏洞', surface: '记攻击面节点 <prefix>:<identifier> 与边，省略 status 保留原态', credential: '存任意明文凭据(不论是否已验证)' },
+  fgs_query: { changes: '节点增量', surface: '读完整攻击面拓扑(五态分层)' },
+  fgs_publish: { fact: '增量确证(含带条件否定，非工具故障)', finding: '本目标已验证漏洞', surface: '记攻击面节点与可选边(note写单行短词，省status/note保留原值，rel可省或drop删边)' },
   evidence_query: { run: '读 Run 大结果(ev-*)', project: '分页读 Artifact(artifact-*)', legion: '读 Project Artifact', execution: '查本 Graph Trace(run_id+event_id 核对原文)' },
-  legion_inspect: { board: '全局板；taskKey+detail=true 看单题 Fact/攻击面/Todo/Run', roster: '活动 Run', run: '查 Run Trace', changes: '调度增量', node: '读 FGS 节点(detail=doc 展开)', triggers: '未处理事件', platform: '刷新平台清单(排查用)' },
+  legion_inspect: { board: '全局板；taskKey+expand=true 看单题 Fact/攻击面/Todo/Run', roster: '活动 Run', run: '查 Run Trace', changes: '调度增量', node: '读 FGS 节点(detail=doc 展开)', triggers: '未处理事件', platform: '刷新平台清单(排查用)' },
   legion_task: { adjust: 'cancel=true 永久取消整题（让槽用 park）；missionId+priority 调优先级', reassign: '结清后换模型', reactivate: '结清后恢复', set_tasks: '录入题目' },
-  legion_plan: { update_step: 'amend 修订、replace 重做、retry 重试(先查 Trace)、cancel 取消', done: '存 STATE 结束本轮', stop: '仅攻击面耗尽永久取消整题(临时阻塞发 HELP)' },
+  legion_plan: { update_step: 'amend 修订、replace 重做、retry 重试(先查 Trace)、cancel 取消', done: '存 STATE 结束本轮' },
   legion_todo: { read: '读 TodoList', write: '替换完整 TodoList(完成须 Fact 验收)' },
   legion_messages: { read: '收件箱' },
   legion_models_manage: { list: '配置内模型', select: '选下轮协调模型' },
   legion_experience: { search: '查源经验(非目标 Fact)', capture: '以确证 Fact 存经验' },
   knowledge_query: { search: '查离线 CVE/模板或核对版本前提', read: '分页读原文' },
-  resource_manage: { list: '列资源', get: '读资源/任务/审计', register: '注册已验证通道/材料(secret 留服务端)' },
+  resource_manage: { list: '列资源(kind 可含 result)', get: '读资源/任务/审计', register: '注册已验证通道/材料(kind 不含 result；secret 留服务端)' },
   remote_files: { read: '读文件', write: '写文本', upload: 'SFTP 上传 Artifact', download: 'SFTP 下载为 Artifact' },
   pivot_manage: { socks: '建隧道', validate: '验路径', paths: '列路由', close: '停路由' },
 }
@@ -66,7 +66,7 @@ const withIgnoredFields = (result: any, action: string, ignored: string[]) => {
   return Array.isArray(result?.content) ? { ...result, content: [...result.content, { type: 'text', text }] } : result
 }
 /** Model-facing schema: literal unions become enums; `minLength: 1` and `uniqueItems` stay enforced by the original schema at execution. Unchanged nodes keep their identity. */
-function compactSchema(node: any): any {
+export function compactSchema(node: any): any {
   if (!node || typeof node !== 'object') return node
   if (Array.isArray(node)) {
     let changed = false
@@ -80,6 +80,25 @@ function compactSchema(node: any): any {
   let changed = false
   const entries = Object.entries(node).filter(([k, v]) => { const drop = k === 'minLength' && v === 1 || k === 'uniqueItems'; changed ||= drop; return !drop }).map(([k, v]) => { const folded = compactSchema(v); if (folded !== v) changed = true; return [k, folded] as const })
   return changed ? Object.fromEntries(entries) : node
+}
+
+/** Merge colliding per-action string schemas into one flat schema instead of degenerate `anyOf` unions; per-action execution still validates against each member's original schema. */
+function mergeConflictSchemas(variants: any[]): any {
+  const simpleString = (s: any) => s && typeof s === 'object' && s.type === 'string' && Object.keys(s).every(k => ['type', 'enum', 'maxLength', 'description'].includes(k))
+  if (variants.every(simpleString)) {
+    const merged: Record<string, any> = { type: 'string' }
+    if (variants.every(v => Array.isArray(v.enum))) {
+      merged.enum = [...new Set(variants.flatMap(v => v.enum))]
+    }
+    const maxLengths = variants.map(v => v.maxLength)
+    if (maxLengths.every((n): n is number => typeof n === 'number')) {
+      merged.maxLength = Math.max(...maxLengths)
+    }
+    const descriptions = [...new Set(variants.map(v => v.description).filter((d): d is string => typeof d === 'string' && d.length > 0))]
+    if (descriptions.length === 1) merged.description = descriptions[0]
+    return merged
+  }
+  return { anyOf: variants }
 }
 /** Fields are serialized once; the description carries each action's own fields, and execute enforces them. */
 export function domainTools<T extends Tool>(tools:T[], allowed:(name:string)=>boolean=()=>true):T[] {
@@ -96,7 +115,7 @@ export function domainTools<T extends Tool>(tools:T[], allowed:(name:string)=>bo
     }
     for(const key of conflicts) {
       const variants=[...new Map(members.filter(m=>m.tool.parameters.properties?.[key]).map(m=>{const schema=compactSchema(m.tool.parameters.properties[key]);return[JSON.stringify(schema),schema]})).values()]
-      properties[key]={anyOf:variants}
+      properties[key]=mergeConflictSchemas(variants)
     }
     const common=(members[0].tool.parameters.required??[]).filter((key:string)=>members.every(m=>(m.tool.parameters.required??[]).includes(key)))
     const parameters={type:'object',properties,required:['action',...common],additionalProperties:false}

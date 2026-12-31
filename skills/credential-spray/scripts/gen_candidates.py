@@ -64,20 +64,20 @@ def generate(keywords, year_min, year_max):
 
 
 def selftest():
-    cands = generate(["weaver"], 2020, 2027)
-    assert "Weaver@2023" in cands, "capitalized year form missing"
-    assert "weaver@2023" in cands, "lowercase year form missing"
-    assert "Weaver2023" in cands, "no-separator year form missing"
-    assert "Weaver_2023" in cands, "underscore year form missing"
-    assert "Weaver#2023" in cands, "hash year form missing"
-    assert "Weaver@2023!" in cands, "bang year form missing across full window"
+    cands = generate(["acme"], 2020, 2027)
+    assert "Acme@2023" in cands, "capitalized year form missing"
+    assert "acme@2023" in cands, "lowercase year form missing"
+    assert "Acme2023" in cands, "no-separator year form missing"
+    assert "Acme_2023" in cands, "underscore year form missing"
+    assert "Acme#2023" in cands, "hash year form missing"
+    assert "Acme@2023!" in cands, "bang year form missing across full window"
     assert len(cands) == len(set(cands)), "candidates must be deduped"
-    assert cands.index("Weaver@2023") < cands.index("Weaver123456"), "year block must precede plain suffixes"
-    combo = generate(["weaver", "ops"], 2020, 2024)
-    assert "Weaver@ops" in combo and "weaver_ops" in combo, "pairwise keyword combo missing"
+    assert cands.index("Acme@2023") < cands.index("Acme123456"), "year block must precede plain suffixes"
+    combo = generate(["acme", "ops"], 2020, 2024)
+    assert "Acme@ops" in combo and "acme_ops" in combo, "pairwise keyword combo missing"
     assert generate(["a", "b"], 2020, 2024) == generate(["a", "b"], 2020, 2024), "must be deterministic"
     assert generate(["  "], 2020, 2023) == [], "blank keyword must produce nothing"
-    print("selftest ok:", len(cands), "candidates for ['weaver'] 2020-2027")
+    print("selftest ok:", len(cands), "candidates for ['acme'] 2020-2027")
 
 
 def main():

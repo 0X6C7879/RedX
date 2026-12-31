@@ -7,15 +7,15 @@ allowed-tools: Bash(node:*) Read Write
 
 # Playwright Browser Automation
 
-Write focused Playwright scripts and execute via `{baseDir}/run.js`. Always run headless in unattended Workers/containers (`headless: true` or `PW_HEADLESS=true` when using `helpers.launchBrowser`, whose default is non-headless if unset). Never reinstall Playwright/browsers during evaluation.
+Write focused Playwright scripts and execute via `run.js` (resolved against this skill's base directory from `<skill_resources>`). Prefer headless in unattended Workers/containers (`headless: true` or `PW_HEADLESS=true` when using `helpers.launchBrowser`, whose default is non-headless if unset). Do not reinstall Playwright/browsers during evaluation.
 
 ## Execute
 
 ```bash
 # File script (prefer TMPDIR unless persisting via PW_SCRIPT_DIR)
-node "{baseDir}/run.js" /tmp/pw-task.js
+node run.js /tmp/pw-task.js
 # Short one-off inline snippet (must close browser inside snippet)
-node "{baseDir}/run.js" -e "const b=await chromium.launch({headless:true});try{const p=await b.newPage();await p.goto('http://target');console.log(await p.title())}finally{await b.close()}"
+node run.js -e "const b=await chromium.launch({headless:true});try{const p=await b.newPage();await p.goto('http://target');console.log(await p.title())}finally{await b.close()}"
 ```
 
 ## Minimal Pattern

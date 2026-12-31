@@ -10,12 +10,12 @@ You already know these tools. This file only lists the fastest command for each 
 ## Rules
 - Work on a copy (`cp --reflink=auto -- T COPY` on Kali Linux). Use `mktemp -d "${TMPDIR:-/tmp}/re.XXXXXX"` for each extraction; reuse your own recorded extraction.
 - Route by `file -b T` and the magic bytes first. Run the cheapest inventory next. Only then decompile or read code.
-- `rg` skips hidden and ignored files, and bundlers hide code (Electron: `.webpack/`, `.vite/`). Always search extracted trees with `rg -uu`.
-- Never `cat` a big or minified file. Slice it: `rg -o '.{0,200}NEEDLE.{0,200}' F | head`. Dump a disassembly once to a file, then grep that file.
+- `rg` skips hidden and ignored files, and bundlers hide code (Electron: `.webpack/`, `.vite/`). Prefer `rg -uu` on extracted trees.
+- Avoid `cat` on a big or minified file. Slice it: `rg -o '.{0,200}NEEDLE.{0,200}' F | head`. Dump a disassembly once to a file, then grep that file.
 - Batch independent probes into ONE shell call with `;` and `echo '--- name'` markers (quoted: zsh expands a bare `==x`). Cap every output with `head` or `-m`.
 - Answer from evidence. In the answer, mark each claim as **seen** (cite file:offset, or a symbol/string) or **inferred**. A fact you did not find is **unknown**, not "absent". Static reading is not observed execution.
-- Use only preinstalled local tools through DSH native Shell. Never install packages, invoke MCP, or download tools during a Mission. If a required tool is missing, report the exact missing command; do not claim analysis succeeded.
-- Turns cost more than bytes. Aim for 2–4 tool calls: one batched recon call, one or two targeted slices, then answer. Stop when every item you were asked has evidence. Do not re-verify what you already saw.
+- Use preinstalled local tools through DSH native Shell. Do not install packages, invoke MCP, or download tools during a Mission. If a required tool is missing, report the exact missing command; do not claim analysis succeeded.
+- Turns cost more than bytes. For a reverse question, aim for 2–4 tool calls: one batched recon call, one or two targeted slices, then answer. This is not a cap on the Step: Mission 立足点全面探索 and Fact 提交 still apply. Stop when every item you were asked has evidence. Do not re-verify what you already saw.
 
 ## First move: one call each, paste and run
 Native (Kali Linux ELF; PE uses `objdump -x T` instead of `readelf`):

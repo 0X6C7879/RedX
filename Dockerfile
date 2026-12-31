@@ -22,6 +22,7 @@ COPY . .
 COPY --from=native /native/target/release/libredx_native.so /redx/packages/redx-engine/src/native/redx_native.node
 RUN node scripts/build-native.mjs --prebuilt
 RUN test -d tools/wordlists/SecLists/.git || bash scripts/fetch-seclists.sh tools/wordlists/SecLists
+RUN test -f tools/bin/linpeas.sh -a -f tools/bin/fscan || bash install/install-tools.sh --binaries
 RUN python3 -m venv /opt/redx/benchmark-venv \
     && /opt/redx/benchmark-venv/bin/python3 -m pip install --no-cache-dir \
        -r skills/tsecbench-api/requirements.txt \
@@ -33,6 +34,6 @@ RUN npm ci --prefix packages/redx-engine \
     && rm -rf /var/lib/apt/lists/*
 
 ENV HOME=/root TZ=Asia/Shanghai \
-    PATH=/opt/redx/benchmark-venv/bin:$PATH
+    PATH=/opt/redx/benchmark-venv/bin:/redx/tools/bin:$PATH
 EXPOSE 8000
 CMD ["sh", "-c", "host=\"$(node scripts/container-host.mjs)\" && exec ./install/start-redx.sh --config /redx/redx.yaml --host \"$host\" --port 8000"]

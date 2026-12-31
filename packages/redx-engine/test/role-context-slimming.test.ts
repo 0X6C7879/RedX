@@ -180,11 +180,12 @@ test('read_surface and mark_surface are shared by Planner and Soldier; surface n
  assert.equal(solAfter.facts.length,solBefore.facts.length+1)
 
  const readSurface=planTools.find(t=>t.name==='read_surface')!
+ assert.equal((readSurface.parameters as {properties?:Record<string,unknown>}).properties?.status,undefined)
+ assert.equal((readSurface.parameters as {properties?:Record<string,unknown>}).properties?.prefix,undefined)
  const full=await readSurface.execute('all',{}) as any
  assert.equal(full.details.nodes.length,120)
- assert.match(full.content[0].text,/- ip:10\.0\.0\.1 \[done\]/)
- const filtered=(await readSurface.execute('done',{status:['done']}) as any).details
- assert.deepEqual(filtered.nodes.map((n:any)=>n.handle),['ip:10.0.0.1'])
+ assert.match(full.content[0].text,/\n10\.0\.0\.0\/24\n/)
+ assert.match(full.content[0].text,/\n  ip:10\.0\.0\.1 \[done\]\n/)
  }finally{store.close()}
 })
 

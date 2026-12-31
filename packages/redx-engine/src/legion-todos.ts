@@ -34,7 +34,7 @@ export class CommanderTodos {
         const fact = scoped.node<Fact>(this.projectId, id, 'fact')
         if (isScopeId(id) || !fact.evidence.length) throw new HttpError(422, 'Todo requires actual target evidence, not Scope or a Worker claim')
         if (item.status === 'completed') {
-          if (!fact.evidence.some(e => e.artifactId || e.runId && e.toolCallId)) throw new HttpError(422, 'Todo Fact '+id+' must reference retained evidence or a real tool result. Description-only evidence cannot complete a Todo. Keep it pending or publish a linked correction Fact with an existing evidence.path; do not repeat the unchanged completion.')
+          if (!fact.evidence.some(e => e.artifactId || e.runId && e.toolCallId)) throw new HttpError(422, 'Todo Fact '+id+' must reference retained evidence or a real tool result. Description-only evidence cannot complete a Todo. Keep it pending or publish a linked correction Fact with an existing evidence[].path; do not repeat the unchanged completion.')
           verify?.(fact)
         }
       }

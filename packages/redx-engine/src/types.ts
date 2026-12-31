@@ -57,15 +57,16 @@ export interface SurfaceNode {
   handle: string
   status: SurfaceStatus
   prefix: string
+  /** Short free-text the model hangs on the node: open ports on an ip, a fingerprint on a service, the key idea on a fn/vm. */
+  note?: string
   createdAt: number
   updatedAt: number
 }
 export interface SurfaceEdge { src: string; dst: string; rel: string; createdAt: number }
 export interface SurfaceGraph { nodes: SurfaceNode[]; edges: SurfaceEdge[] }
-export interface SurfaceMarkItem { handle: string; status?: SurfaceStatus }
-export interface SurfaceMarkEdge { src: string; dst: string; rel: string }
+export interface SurfaceMarkItem { handle: string; status?: SurfaceStatus; note?: string }
+export interface SurfaceMarkEdge { src: string; dst: string; rel?: string }
 export interface SurfaceMarkInput { items?: SurfaceMarkItem[]; edges?: SurfaceMarkEdge[] }
-export interface SurfaceReadFilter { status?: SurfaceStatus[]; prefix?: string }
 export interface SurfaceUpsertResult { graphId: string; handles: string[]; createdHandles: string[]; edgesCreated: number }
 export interface Fact extends NodeBase { producerRunId?:string; kind: 'fact'; title: string; description: string; doc?: Evidence; stepId: string | null; evidence: Evidence[]; producerStepIds?: string[]; superseded?: { reason: string; by?: string; at: string } }
 export interface Goal extends NodeBase { kind: 'goal'; description: string; parentId: string | null; status: 'open' | 'achieved' | 'cancelled'; evidenceIds: string[] }

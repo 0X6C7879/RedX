@@ -30,7 +30,7 @@ export type {
 export { activateAgent, resolveReasoningEffort } from './agent.js'
 export type { EngineSchedulerHandle } from './scheduler.js'
 export { accumulateUsage, eventProjection } from './audit.js'
-export { mountExecutionTools } from './execution-tools.js'
+export { mountCommanderShell, mountExecutionTools } from './execution-tools.js'
 export { PluginManager, PluginError, registerPluginRoutes } from './plugins.js'
 export type { PluginManifest, PluginView, UserEntry } from './plugins.js'
 export { initState, state, disposeState } from './state.js'

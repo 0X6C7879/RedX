@@ -81,7 +81,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
       for (const source of retained) evidence.read(projectId!, source.artifactId!)
       return
     }
-    if (!fact.evidence.some(e => e.runId && e.toolCallId && store.db.prepare("SELECT 1 FROM audit_events WHERE project_id=? AND run_id=? AND json_extract(data,'$.graph_id')=? AND json_extract(data,'$.kind')='tool.completed' AND (json_extract(data,'$.tool_call_id')=? OR json_extract(data,'$.call_id')=?)").get(projectId!, e.runId, fact.graphId!, e.toolCallId, e.toolCallId))) throw new HttpError(422, 'Fact ' + fact.id + ' has no retained evidence or real tool result; publish a linked correction with evidence.path before acceptance')
+    if (!fact.evidence.some(e => e.runId && e.toolCallId && store.db.prepare("SELECT 1 FROM audit_events WHERE project_id=? AND run_id=? AND json_extract(data,'$.graph_id')=? AND json_extract(data,'$.kind')='tool.completed' AND (json_extract(data,'$.tool_call_id')=? OR json_extract(data,'$.call_id')=?)").get(projectId!, e.runId, fact.graphId!, e.toolCallId, e.toolCallId))) throw new HttpError(422, 'Fact ' + fact.id + ' has no retained evidence or real tool result; publish a linked correction with evidence[].path before acceptance')
   }
   const verifyGoalEvidence = (scoped: Store, ids: string[]) => {
     for (const id of ids) {
@@ -95,7 +95,10 @@ export function legionTools(store: Store, actor: string, projectId: string | und
   })
   const taskStopTool = (executorLabel: 'Soldier' | 'Worker') => {
     const scoped = store.forGraph(projectId!, step!.graphId!)
-    return tool('legion_task_stop', `仅攻击面耗尽时永久取消整题（不宣称达成）；平台 409/实例慢/调度暂缓禁调，改发 HELP；先结清其他 ${executorLabel}。`, Type.Object({ reason: text, state: text }, { additionalProperties: false }), args => {
+    const desc = benchmark
+      ? `仅攻击面耗尽时永久取消整题（不宣称达成）；平台 409/实例慢/调度暂缓禁调，改发 HELP；先结清其他 ${executorLabel}。`
+      : `仅攻击面耗尽时永久取消本任务（不宣称达成）；先结清其他 ${executorLabel}。`
+    return tool('legion_task_stop', desc, Type.Object({ reason: text, state: text }, { additionalProperties: false }), args => {
       if (scoped.nodes<Step>(projectId!, ['step']).some(s => s.id !== step!.id && ['pending', 'running', 'paused'].includes(s.status)) || store.runsByStatus('unknown', projectId!).some(r => r.graphId === step!.graphId)) throw new HttpError(409, step!.role === 'soldier' ? 'Another Soldier is still working on this task; coordinate with it or hand off instead of stopping the whole task' : 'Settle remaining task work before stopping')
       legion.saveState(projectId, actor, args.state)
       const goal = scoped.node<Goal>(projectId!, step!.goalId, 'goal')
@@ -186,7 +189,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
     if (isCoordinator) {
       return [
         benchmarkRoster,
-        tool('legion_board', "精简 Board；taskKey 聚焦，detail=true 查单题 FGS Fact 标题、攻击面、Todo、活跃 Run 与恢复条件。", Type.Object({ taskKey: Type.Optional(text), detail: Type.Optional(Type.Boolean()) }, { additionalProperties: false }), args => ({ ...legion.boardSummary(args.taskKey, args.detail), capacity: { ...legion.questionCapacity(settings()?.maxBenchmarkTasks ?? null), maxProjectWorkers: settings()?.maxProjectWorkers, maxRunningProjects: settings()?.maxRunningProjects, runningWorkers: Number(store.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE status='running'").get()!.n), runningCommanders: Number(store.db.prepare("SELECT COUNT(*) AS n FROM project_campaigns WHERE json_extract(data,'$.status')='running'").get()!.n) } })),
+        tool('legion_board', "精简 Board；taskKey 聚焦，expand=true 查单题 FGS Fact 标题、攻击面、Todo、活跃 Run 与恢复条件。", Type.Object({ taskKey: Type.Optional(text), expand: Type.Optional(Type.Boolean()) }, { additionalProperties: false }), args => ({ ...legion.boardSummary(args.taskKey, args.expand), capacity: { ...legion.questionCapacity(settings()?.maxBenchmarkTasks ?? null), maxProjectWorkers: settings()?.maxProjectWorkers, maxRunningProjects: settings()?.maxRunningProjects, runningWorkers: Number(store.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE status='running'").get()!.n), runningCommanders: Number(store.db.prepare("SELECT COUNT(*) AS n FROM project_campaigns WHERE json_extract(data,'$.status')='running'").get()!.n) } })),
         tool('legion_read_run', "查本 Project 指定 Soldier/General 的 Audit 摘要索引；query 搜索，after/before 分页，eventId 展开单条原文。默认不含 Thinking/重复参数。", Type.Object({ runId: text, after: Type.Optional(Type.Integer({ minimum: 0 })), before: Type.Optional(Type.Integer({ minimum: 1 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), query: Type.Optional(text), eventId: Type.Optional(Type.Integer({ minimum: 1 })), includeThinking: Type.Optional(Type.Boolean()) }, { additionalProperties: false }), args => readRunTrace(store, projectId!, args.runId, args, undefined)),
         tool('legion_read_node', "只读单题 FGS 节点与关联 Fact 摘要；detail=doc 展开 Doc/Evidence 引用（不改图）。", Type.Object({ id: text, detail: Type.Optional(Type.Union([Type.Literal('summary'), Type.Literal('doc')])) }, { additionalProperties: false }), args => store.readNode(projectId!, args.id, args.detail)),
         tool('legion_read_changes', "分页读调度增量（latest=true 直取最新）；处理后用 legion_wait 确认 cursor。", Type.Object({ after: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), latest: Type.Optional(Type.Boolean()) }, { additionalProperties: false }), args => legion.readCommandChanges(projectId!, args.after, args.limit, args.latest)),
@@ -254,7 +257,11 @@ export function legionTools(store: Store, actor: string, projectId: string | und
       ...(isGeneral || ownsPlanning ? [tool('legion_experience_search', "查留存源项目经验；非目标 Fact，须在目标核对产品/版本/范围。", Type.Object({ query: text, family: Type.Optional(text) }), args => experience().search(args.query, args.family))] : []),
       ...(isGeneral ? [tool('legion_experience_capture', "以确证源 Fact ID 保存可复用 Markdown 经验并立即更新 FTS5；不将猜测写成确证。", Type.Object({ family: text, title: text, body: text, factIds: Type.Array(text, { minItems: 1 }) }), args => experience().capture(project(), args))] : []),
       ...(isGeneral ? [tool('legion_state', "读或中途暂存 STATE（最终 STATE 由 legion_plan_done 保存）。", Type.Object({ summary: Type.Optional(text) }), args => args.summary ? legion.saveState(projectId, actor, args.summary) : { state: store.assignment(store.run(actor))?.handoff ?? '' }), benchmarkRoster] : []),
-      tool('legion_message', "发持久消息：receiver 填 commander/taskPlanner/Step ID/Run ID；pending/queued≠已处理。", Type.Object({ receiver: text, type: messageType, content: text }), args => legion.message(project(), actor, args.receiver, args.type ?? 'MESSAGE', args.content)),
+      tool('legion_message', isGeneral
+        ? "发持久消息：receiver 填 commander/Step ID/Run ID；pending/queued≠已处理。"
+        : ownsPlanning
+          ? "发持久消息：receiver 填 commander/同伴 Step ID/Run ID；pending/queued≠已处理。"
+          : "发持久消息：receiver 填 commander/taskPlanner/Step ID/Run ID；pending/queued≠已处理。", Type.Object({ receiver: text, type: messageType, content: text }), args => legion.message(project(), actor, args.receiver, args.type ?? 'MESSAGE', args.content)),
       tool('legion_inbox', "读持久消息及投递状态；消息非 Fact。", Type.Object({}), () => legion.messages(project(), actor)),
       ...(!isGeneral ? [tool('legion_wait', "等新图事件或待收消息；连续等时 after 填上次 cursor。", Type.Object({ after: Type.Optional(Type.Integer({ minimum: 0 })) }), (args, signal) => legion.wait(project(), actor, args.after ?? store.run(actor).deliveredGraphCursor ?? 0, signal))] : []),
     ]
@@ -327,7 +334,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
       tool('legion_experience_capture', "以确证源 Fact ID 保存可复用 Markdown 经验并立即更新 FTS5；不将猜测写成确证。", Type.Object({ ...scope, family: text, title: text, body: text, factIds: Type.Array(text, { minItems: 1 }) }), args => experience().capture(project(args), args)),
       tool('legion_state', "读或中途暂存 STATE（最终 STATE 由 legion_finish 保存）。", Type.Object({ summary: Type.Optional(text) }), args => args.summary ? legion.saveState(projectId, actor, args.summary) : { state: legion.campaign().state }),
       tool('legion_roster', "发消息前查本 Project 活动 Run ID、角色、任务；不含凭据/外部执行。", Type.Object(scope), args => [...store.runsByStatus('running', project(args)), ...store.runsByStatus('paused', project(args))].filter(run => run.stepId).map(run => { const s = store.node<Step>(project(args), run.stepId!, 'step'); return { runId: run.id, stepId: s.id, role: s.role, taskKey: s.taskKey, status: run.status, worker: run.worker } })),
-      tool('legion_message', "发持久消息：receiver 填 commander/taskPlanner/Step ID/Run ID，type 默认 MESSAGE；pending/queued≠已处理。", Type.Object({ ...scope, receiver: text, type: messageType, content: text }), args => legion.message(project(args), actor, args.receiver, args.type ?? 'MESSAGE', args.content)),
+      tool('legion_message', "发持久消息：receiver 填 taskPlanner/Step ID/Run ID，type 默认 MESSAGE；pending/queued≠已处理。", Type.Object({ ...scope, receiver: text, type: messageType, content: text }), args => legion.message(project(args), actor, args.receiver, args.type ?? 'MESSAGE', args.content)),
       tool('legion_inbox', "读本人的持久消息及实际投递状态；消息未验证，不是 Fact。", Type.Object(scope), args => legion.messages(project(args), actor)),
       tool('legion_hint', "将用户指令写成该 Graph 的未验证 Hint，会唤醒 Planner。", Type.Object({ projectId: text, graphId: text, content: text }), args => store.forGraph(project(args), args.graphId).addInput(project(args), 'hint', args.content, 'main')),
       tool('legion_commander_model', "选下轮配置内 Main 模型，存 STATE 并等本轮结清；不建 key 池/模型 fallback。", Type.Object({ worker: text }), args => {
@@ -371,7 +378,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
       tool('legion_experience_capture', "以确证源 Fact ID 保存可复用 Markdown 经验并立即更新 FTS5；不将猜测写成确证。", Type.Object({ family: text, title: text, body: text, factIds: Type.Array(text, { minItems: 1 }) }), args => experience().capture(project(), args)),
       tool('legion_state', "读或中途暂存 STATE（最终 STATE 由 legion_plan_done 保存）。", Type.Object({ summary: Type.Optional(text) }), args => args.summary ? legion.saveState(projectId, actor, args.summary) : { state: store.assignment(store.run(actor))?.handoff ?? '' }),
       tool('legion_roster', "发消息前查本 Project 活动 Run ID、角色、任务；不含凭据/外部执行。", Type.Object({}), () => [...store.runsByStatus('running', project()), ...store.runsByStatus('paused', project())].filter(run => run.stepId).map(run => { const s = store.node<Step>(project(), run.stepId!, 'step'); return { runId: run.id, stepId: s.id, role: s.role, taskKey: s.taskKey, status: run.status, worker: run.worker } })),
-      tool('legion_message', "发持久消息：receiver 填 commander/taskPlanner/Step ID/Run ID，type 默认 MESSAGE；pending/queued≠已处理。", Type.Object({ receiver: text, type: messageType, content: text }), args => legion.message(project(), actor, args.receiver, args.type ?? 'MESSAGE', args.content)),
+      tool('legion_message', "发持久消息：receiver 填 commander/Step ID/Run ID，type 默认 MESSAGE；pending/queued≠已处理。", Type.Object({ receiver: text, type: messageType, content: text }), args => legion.message(project(), actor, args.receiver, args.type ?? 'MESSAGE', args.content)),
       tool('legion_inbox', "读本人的持久消息及实际投递状态；消息未验证，不是 Fact。", Type.Object({}), () => legion.messages(project(), actor)),
     ]
     if (ownsPlanning) {

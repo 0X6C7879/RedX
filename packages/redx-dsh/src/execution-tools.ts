@@ -7,7 +7,7 @@
  * @module redx-execution-tools
  */
 
-import { accessSync, constants, existsSync } from 'node:fs'
+import { accessSync, constants, existsSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import type { CordisFiber, RuntimeTask, ScopedContext } from './types.js'
 import { load, mount, repoRoot } from './loader.js'
@@ -147,24 +147,62 @@ function availableLspServers(): Record<string, { command: string; args: string[]
   return servers
 }
 
+function hasDirEntries(directory: string): boolean {
+  if (!existsSync(directory)) return false
+  try {
+    return readdirSync(directory).some(entry => !entry.startsWith('.'))
+  } catch {
+    return false
+  }
+}
+
 /** The local security-asset map: wordlists, payload libraries, PoC references,
  * and tunnel binaries meant to be uploaded to target machines (not local PATH
- * tools). Only asset groups present on disk are listed; an empty tools
+ * tools). Only populated asset groups present on disk are listed; an empty tools
  * directory yields no section at all. */
 export function toolsSectionText(toolsDir: string): string {
   const lines: string[] = []
   const group = (sub: string, variable: string, text: string) => {
     const directory = process.env[variable] ?? path.join(toolsDir, sub)
-    if (existsSync(directory)) lines.push(`${text}：$${variable}（${directory}）`)
+    if (hasDirEntries(directory)) lines.push(`${text}：$${variable}（${directory}）`)
   }
   group('wordlists', 'REDX_WORDLISTS_DIR', '字典（enterprise-weak-passwords.txt、SecLists/Passwords/Common-Credentials/{xato-net-10-million-passwords-1000,10k-most-common}.txt、SecLists/Passwords/Leaked-Databases/rockyou.txt、SecLists/Usernames/top-usernames-shortlist.txt、SecLists/Discovery/Web-Content/common.txt）')
   group('payloads', 'REDX_PAYLOADS_DIR', 'Payload 库 PayloadsAllTheThings')
   group('poc', 'REDX_POC_DIR', 'PoC 参考')
-  group('bin', 'REDX_TOOLS_BIN', '靶机隧道文件（按目标 OS/arch 选择上传，非本机工具）')
+  group('bin', 'REDX_TOOLS_BIN', '便携安全工具：内网扫描(fscan/fscan_*)、隧道(chisel/plink)与提权枚举(linpeas.sh/les.sh/pspy/winPEAS/PrivescCheck.ps1)，本机可直接跑 fscan/chisel，靶机按 OS/arch 选上传')
   const skillResources = path.join(toolsDir, 'skill-resources')
-  if (existsSync(skillResources)) lines.push(`补充 Skill 参考资料（按需读取）：${skillResources}`)
+  if (hasDirEntries(skillResources)) lines.push(`补充 Skill 参考资料（按需读取）：${skillResources}`)
   if (!lines.length) return ''
   return `离线安全资产，优先复用：\n${lines.join('\n')}`
+}
+
+/** Minimal shell + read-only filesystem stack for Benchmark Commander when reading
+ * task materials or debugging platform registration. Excludes write/edit/skills and
+ * offensive asset catalogs so Coordinator sessions never see execution skills. */
+export async function mountCommanderShell(scoped: ScopedContext, config: { cwd: string }): Promise<ScopedContext> {
+  for (const service of ['shell', 'shellEnv', 'fs', 'sandboxPolicy']) {
+    scoped = scoped.isolate(service)
+  }
+  await mount(scoped, `${VENDOR}/sandbox/sandbox-policy/lib/index.js`, { mode: 'danger-full-access', workspaceRoot: config.cwd })
+  await mount(scoped, process.platform === 'win32'
+    ? `${VENDOR}/shell/pwsh-local/lib/index.js`
+    : `${VENDOR}/shell/bash-local/lib/index.js`, { cwd: config.cwd })
+  await mount(scoped, `${VENDOR}/fs/fs-local/lib/index.js`, { cwd: config.cwd })
+  await mount(scoped, `${VENDOR}/shell/shell-env/lib/index.js`)
+  const shellTool = process.platform === 'win32'
+    ? `${VENDOR}/shell/tool-pwsh/lib/index.js`
+    : `${VENDOR}/shell/tool-bash/lib/index.js`
+  await mount(scoped, shellTool, { enableRunInBackground: false })
+  await mount(scoped, `${VENDOR}/fs/fs-observation-policy/lib/index.js`)
+  await mount(scoped, `${VENDOR}/fs/tool-fs/lib/index.js`, {
+    read: true,
+    readImage: false,
+    write: false,
+    edit: false,
+    applyPatch: false,
+    readMaxBytes: 16 * 1024,
+  })
+  return scoped
 }
 
 /** The existing filesystem, shell, and Skill stack, shared by every
@@ -176,9 +214,16 @@ export async function mountExecutionTools(scoped: ScopedContext, config: Executi
   const { scopeOf } = config.onSchemas ? await load('vendor/deepseek-harness/packages/core/scope/lib/index.js') : { scopeOf: undefined }
   const definitions = () => (scoped as any).get('redxToolRegistry').catalog(scopeOf!(scoped))
   if (!EXECUTOR_TASKS.includes(config.task.type)) return scoped
-  // Skills call the lockfile-pinned CLIs (asar, prettier) by bare name.
-  const bin = path.join(repoRoot, 'node_modules/.bin')
-  if (!(process.env.PATH ?? '').split(path.delimiter).includes(bin)) process.env.PATH = bin + path.delimiter + (process.env.PATH ?? '')
+  // Skills call lockfile-pinned CLIs (asar, prettier) and portable tools/bin CLIs (fscan, chisel) by bare name.
+  const extraBins = [
+    path.join(repoRoot, 'node_modules/.bin'),
+    process.env.REDX_TOOLS_BIN || path.join(repoRoot, 'tools/bin'),
+  ]
+  const currentPath = (process.env.PATH ?? '').split(path.delimiter)
+  for (const dir of extraBins) {
+    if (dir && !currentPath.includes(dir)) currentPath.unshift(dir)
+  }
+  process.env.PATH = currentPath.filter(Boolean).join(path.delimiter)
   const available = config.available ?? (() => false)
   const active = new Map<string, CordisFiber[]>()
   const jobs = available('redx-jobs')
@@ -209,7 +254,9 @@ export async function mountExecutionTools(scoped: ScopedContext, config: Executi
     includeDefaultRoots: false,
     customSkillDirs: [config.skillsDir],
   })
-  const excludedSkills = ghidraAvailable() ? [] : ['ghidra-headless']
+  const excludedSkills: string[] = []
+  if (!ghidraAvailable()) excludedSkills.push('ghidra-headless')
+  if (config.task.type !== executorRole('benchmark')) excludedSkills.push('tsecbench-api')
   await mount(scoped, `${VENDOR}/skill/tool-skill/lib/index.js`,
     excludedSkills.length ? { excludedSkills } : undefined)
   config.onSchemas?.('redx-core', definitions())

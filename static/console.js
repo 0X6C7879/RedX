@@ -73,39 +73,34 @@ window.toolsPage = function () {
 window.credentialsPage = function () {
   return {
     items: [], projects: [], scope: 'global', exportText: '',
-    query: '', kind: '', projectFilter: '', onlyVerified: false,
-    revealAll: false, revealed: {}, copiedId: '',
+    query: '', kind: '', projectFilter: '',
+    copiedId: '',
     loading: false, saving: false, error: '', notice: '', active: false,
     addMode: 'single',
-    form: { kind: 'password', user: '', secret: '', source: '', verifiedOn: '' },
-    bulk: { kind: 'password', source: '', text: '' },
+    form: { kind: 'password', user: '', secret: '' },
+    bulk: { kind: 'password', text: '' },
     kindLabel(k) { return ({ password: '密码', key: '私钥', token: 'Token' })[k] || k; },
     scopeLabel(s) { return ({ global: '全局共享', project: '项目共享', task: '单题隔离' })[s] || s; },
     get stats() {
       return [
-        { key: 'all', label: '全部凭据', count: this.items.length, tone: '', active: !this.kind && !this.onlyVerified },
-        { key: 'password', label: '明文密码', count: this.items.filter(c => c.kind === 'password').length, tone: 'cyan', active: this.kind === 'password' && !this.onlyVerified },
-        { key: 'key', label: 'SSH 私钥', count: this.items.filter(c => c.kind === 'key').length, tone: 'violet', active: this.kind === 'key' && !this.onlyVerified },
-        { key: 'verified', label: '已验证命中', count: this.items.filter(c => (c.verifiedOn || []).length > 0).length, tone: 'green', active: this.onlyVerified },
+        { key: 'all', label: '全部凭据', count: this.items.length, tone: '', active: !this.kind },
+        { key: 'password', label: '明文密码', count: this.items.filter(c => c.kind === 'password').length, tone: 'cyan', active: this.kind === 'password' },
+        { key: 'key', label: 'SSH 私钥', count: this.items.filter(c => c.kind === 'key').length, tone: 'violet', active: this.kind === 'key' },
+        { key: 'token', label: 'Token', count: this.items.filter(c => c.kind === 'token').length, tone: 'green', active: this.kind === 'token' },
       ];
     },
     selectStat(key) {
-      if (key === 'all') { this.kind = ''; this.onlyVerified = false; }
-      else if (key === 'verified') { this.onlyVerified = !this.onlyVerified; }
-      else { this.onlyVerified = false; this.kind = this.kind === key ? '' : key; }
+      if (key === 'all') { this.kind = ''; }
+      else { this.kind = this.kind === key ? '' : key; }
     },
     get filtered() {
       const q = this.query.trim().toLowerCase();
       return this.items.filter(c =>
         (!this.kind || c.kind === this.kind) &&
-        (!this.onlyVerified || (c.verifiedOn || []).length > 0) &&
         (!this.projectFilter || (this.projectFilter === '__global__' ? !c.projectId : c.projectId === this.projectFilter)) &&
-        (!q || [c.user, c.source, c.taskKey, c.projectTitle, ...(c.verifiedOn || []), ...(c.triedTargets || [])].join(' ').toLowerCase().includes(q))
+        (!q || [c.user, c.secret, c.taskKey, c.projectTitle].join(' ').toLowerCase().includes(q))
       );
     },
-    isRevealed(id) { return this.revealAll || !!this.revealed[id]; },
-    toggleReveal(id) { this.revealed[id] = !this.revealed[id]; },
-    maskedSecret(item) { return item.kind === 'key' ? `KEY · ${item.secret.length} chars` : '••••••••'; },
     async copyValue(text, key) {
       try {
         await navigator.clipboard.writeText(text);
@@ -126,8 +121,8 @@ window.credentialsPage = function () {
     },
     openAdd() {
       this.error = ''; this.notice = '';
-      this.form = { kind: 'password', user: '', secret: '', source: '', verifiedOn: '' };
-      this.bulk = { kind: 'password', source: '', text: '' };
+      this.form = { kind: 'password', user: '', secret: '' };
+      this.bulk = { kind: 'password', text: '' };
       this.$refs.credDialog.showModal();
     },
     async submitAdd() {
@@ -137,17 +132,14 @@ window.credentialsPage = function () {
         let payload;
         if (this.addMode === 'bulk') {
           if (!this.bulk.text.trim()) throw new Error('请输入至少一条凭据');
-          payload = { bulkText: this.bulk.text, kind: this.bulk.kind, source: this.bulk.source.trim() || '手动批量导入' };
+          payload = { bulkText: this.bulk.text, kind: this.bulk.kind };
         } else {
           if (!this.form.secret.trim()) throw new Error('请输入密码 / 私钥 / Token');
-          const verifiedOn = this.form.verifiedOn.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean);
           payload = {
             credentials: [{
               user: this.form.user.trim(),
               secret: this.form.secret,
               kind: this.form.kind,
-              source: this.form.source.trim() || '手动录入',
-              ...(verifiedOn.length ? { verifiedOn } : {}),
             }],
           };
         }

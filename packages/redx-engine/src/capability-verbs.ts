@@ -153,13 +153,13 @@ const ADAPTERS: readonly AdapterDefinition[] = [
     id: 'webshell', label: 'WebShell', pluginId: 'redx-webshell',
     verbs: [...fileVerbs, 'remote.file.read', 'remote.file.write', 'remote.file.list', 'remote.file.mkdir', 'remote.file.touch', 'remote.file.stat', 'remote.file.hash', 'remote.file.move', 'remote.file.delete', 'remote.task'],
     kinds: ['webshell'],
-    establish: '先取得一个可用的 WebShell 并用 webshell_register 注册(或经 Web UI 资源页登记),即可自动复用。',
+    establish: '先取得一个可用的 WebShell 并用 webshell_manage(action=register) 注册(或经 Web UI 资源页登记),即可自动复用。',
   },
   {
     id: 'c2', label: 'C2 会话', pluginId: 'redx-c2',
     verbs: [...fileVerbs, 'remote.file.read', 'remote.file.write', 'remote.file.list', 'remote.file.mkdir', 'remote.file.touch', 'remote.file.stat', 'remote.file.hash', 'remote.file.move', 'remote.file.delete', 'remote.task'],
     kinds: ['c2_session'],
-    establish: '先创建 C2 listener 并等待会话上线(Web UI 运维页或 c2_* 工具),会话即成为可复用通道。',
+    establish: '先创建 C2 listener 并等待会话上线(Web UI 运维页或 c2_manage/c2_payload 工具),会话即成为可复用通道。',
   },
   {
     id: 'ssh-sftp', label: 'SSH/SFTP', pluginId: 'redx-c2',
@@ -169,17 +169,17 @@ const ADAPTERS: readonly AdapterDefinition[] = [
   {
     id: 'session-probe-webshell', label: 'WebShell 会话探测', pluginId: 'redx-session-probe', requiresPlugins: ['redx-webshell'],
     verbs: ['remote.session.probe'], kinds: ['webshell'],
-    establish: '先登记 WebShell 配置，再通过 remote.session.probe 验证真实能力。',
+    establish: '先登记 WebShell 配置，再通过 remote_session_probe 验证真实能力。',
   },
   {
     id: 'session-probe-c2', label: 'C2 会话探测', pluginId: 'redx-session-probe', requiresPlugins: ['redx-c2'],
     verbs: ['remote.session.probe'], kinds: ['c2_session'],
-    establish: '先等待 C2/SSH 会话真实上线，再通过 remote.session.probe 验证。',
+    establish: '先等待 C2/SSH 会话真实上线，再通过 remote_session_probe 验证。',
   },
   {
     id: 'proxy', label: '代理/Pivot', pluginId: 'redx-pivot', verbs: ['pivot.socks', 'pivot.validate', 'pivot.paths', 'pivot.close'],
     kinds: ['proxy'],
-    establish: '用 pivot.socks 建立托管 SSH Forward/Chisel；Ligolo 禁用。',
+    establish: '用 pivot_manage(action=socks) 建立托管 SSH Forward/Chisel；Ligolo 禁用。',
   },
 ]
 
@@ -322,7 +322,7 @@ export async function dispatchVerb(runtime: VerbRuntime, verb: string, args: Rec
     const output = String(current.output_summary ?? '')
     return { task_id: task.id, attempt_id: current.attempt_id, channel: { resource_id: channel.id, kind: channel.kind, target: channel.target }, status: current.status as string, output, result: JSON.parse(current.result_json || '{}'), result_ref: current.result_ref ?? null }
   }
-  return { task_id: task.id, channel: { resource_id: channel.id, kind: channel.kind, target: channel.target }, status: runtime.operations.task(task.id).status as string, note: '任务仍在排队或执行;稍后用 remote.task(task_id) 查询结果。' }
+  return { task_id: task.id, channel: { resource_id: channel.id, kind: channel.kind, target: channel.target }, status: runtime.operations.task(task.id).status as string, note: '任务仍在排队或执行;稍后用 remote_task(task_id) 查询结果。' }
 }
 
 /** The polling verb registered alongside any dispatchable remote verb. */
@@ -438,7 +438,7 @@ export function resourceTools(context: TaskContext, runtime: VerbRuntime): Agent
       }),
     verbTool('resource_list',
       '按 kind/关键词列共享资源。',
-      Type.Object({ kind: Type.Optional(Type.String()), q: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })) }),
+      Type.Object({ kind: Type.Optional(Type.Union(resourceKinds.map(kind => Type.Literal(kind)))), q: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 500 })) }),
       args => {
         const clauses: string[] = ['project_id=?'], values: unknown[] = [context.run.projectId]
         if (typeof args.kind === 'string' && args.kind !== '') { clauses.push('kind=?'); values.push(args.kind) }
