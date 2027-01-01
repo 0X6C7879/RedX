@@ -53,4 +53,4 @@ scripts/gen_candidates.py --keyword <产品名> --keyword <公司名> [--year-mi
 - **用户名跨服务独立**：FTP/SMTP/Web 单服务拒绝或黑名单（如 vsFTPd `530 Permission denied`）只说明该服务，不要据此从 SSH 等其他服务剔除 `admin`/`root`/`sysadmin`。
 - 字典类否定结论宜以实际跑完对应优先级阶段为前提，避免凭少量样本主观放弃。
 - 候选关键词只从当前目标的环境线索动态提取，不硬编码任何单题口令。
-- **命中即入库**：`hydra`/`fcrackzip`/`john` 命中，或凭任意口令认证登录成功，立即 `fgs_publish(action=credential)` 入库（回写 `$DSH_CREDS_FILE`）再横向复测；口令写进 Fact 正文不等于入库。password/token 最长 256；超过 256 或 PEM/私钥用 `kind:"key"`（最长 4096，不同步 `$DSH_CREDS_FILE`）。
+- **命中即入库**：`hydra`/`fcrackzip`/`john` 命中，或凭任意口令认证登录成功，立即 `fgs_publish(action=credential)` 入库（回写 `$DSH_CREDS_FILE`）再横向复测；口令写进 Fact 正文不等于入库。私钥或长密钥用 `kind:"key"`（仅入库，不同步 `$DSH_CREDS_FILE`；长度边界见工具 Schema）。

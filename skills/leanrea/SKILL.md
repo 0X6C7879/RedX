@@ -8,31 +8,31 @@ description: "用本地 CLI 逆向已发布软件：Electron/JS、Mach-O/ELF/PE�
 You already know these tools. This file only lists the fastest command for each target, and the traps.
 
 ## Rules
-- Work on a copy (`cp --reflink=auto -- T COPY` on Kali Linux). Use `mktemp -d "${TMPDIR:-/tmp}/re.XXXXXX"` for each extraction; reuse your own recorded extraction.
+- Work on a copy (`cp --reflink=auto -- T COPY` on Kali Linux). Use `mktemp -d ./re.XXXXXX` inside the current working directory for each extraction so artifacts stay citable via relative `evidence[].path`; reuse your own recorded extraction.
 - Route by `file -b T` and the magic bytes first. Run the cheapest inventory next. Only then decompile or read code.
 - `rg` skips hidden and ignored files, and bundlers hide code (Electron: `.webpack/`, `.vite/`). Prefer `rg -uu` on extracted trees.
 - Avoid `cat` on a big or minified file. Slice it: `rg -o '.{0,200}NEEDLE.{0,200}' F | head`. Dump a disassembly once to a file, then grep that file.
 - Batch independent probes into ONE shell call with `;` and `echo '--- name'` markers (quoted: zsh expands a bare `==x`). Cap every output with `head` or `-m`.
 - Answer from evidence. In the answer, mark each claim as **seen** (cite file:offset, or a symbol/string) or **inferred**. A fact you did not find is **unknown**, not "absent". Static reading is not observed execution.
-- Use preinstalled local tools through DSH native Shell. Do not install packages, invoke MCP, or download tools during a Mission. If a required tool is missing, report the exact missing command; do not claim analysis succeeded.
+- Prefer preinstalled local CLI tools through DSH native Shell for reverse analysis; avoid installing packages or downloading tools during a Mission. If a required tool is missing, report the exact missing command; do not claim analysis succeeded.
 - Turns cost more than bytes. For a reverse question, aim for 2–4 tool calls: one batched recon call, one or two targeted slices, then answer. This is not a cap on the Step: Mission 立足点全面探索 and Fact 提交 still apply. Stop when every item you were asked has evidence. Do not re-verify what you already saw.
 
 ## First move: one call each, paste and run
 Native (Kali Linux ELF; PE uses `objdump -x T` instead of `readelf`):
 ```sh
-T=./bin; D=$(mktemp -d "${TMPDIR:-/tmp}/re.XXXXXX"); cp --reflink=auto -- "$T" "$D/target"; T="$D/target"; file "$T"; echo '--- HEADERS'; readelf -hlSW "$T" | head -100; echo '--- LIBS'; readelf -dW "$T" | head -80; echo '--- SYMBOLS'; nm -D "$T" | head -150; echo '--- STRINGS'; strings -a -n 6 "$T" | head -400; objdump -d "$T" > "$D/dis.txt"; echo "Disassembly: $D/dis.txt"
+T=./bin; D=$(mktemp -d ./re.XXXXXX); cp --reflink=auto -- "$T" "$D/target"; T="$D/target"; file "$T"; echo '--- HEADERS'; readelf -hlSW "$T" | head -100; echo '--- LIBS'; readelf -dW "$T" | head -80; echo '--- SYMBOLS'; nm -D "$T" | head -150; echo '--- STRINGS'; strings -a -n 6 "$T" | head -400; objdump -d "$T" > "$D/dis.txt"; echo "Disassembly: $D/dis.txt"
 ```
 For pseudocode, load the existing `ghidra-headless` Skill and use its deployed export scripts, or use `r2` directly. Do not assume a `DecompileAll.java` script exists. Ghidra on Kali is under `/usr/share/ghidra`; use its `support/analyzeHeadless` with the existing scripts.
 
 Native (Mach-O, only on a macOS analysis host; Apple tools are not available on Kali):
 ```sh
-T=./bin; D=$TMPDIR/re/$(basename $T); mkdir -p $D; file $T; lipo -info $T; otool -L $T; echo '--- EXPORTS'; nm -gU $T | head -150; echo '--- IMPORTS'; nm -u $T | rg -v '^__Z|napi_' | tr '\n' ' '; echo; echo '--- STRINGS'; strings -a -n 6 $T | rg -v '^[_$.]' | head -400; otool -tV $T > $D/dis.txt; echo '--- FUNCS'; rg '^[_a-zA-Z].*:$' $D/dis.txt | rg -v '^_?_?Z?N?St3' | head -150
+T=./bin; D=./re-$(basename "$T"); mkdir -p "$D"; file "$T"; lipo -info "$T"; otool -L "$T"; echo '--- EXPORTS'; nm -gU "$T" | head -150; echo '--- IMPORTS'; nm -u "$T" | rg -v '^__Z|napi_' | tr '\n' ' '; echo; echo '--- STRINGS'; strings -a -n 6 "$T" | rg -v '^[_$.]' | head -400; otool -tV "$T" > "$D/dis.txt"; echo '--- FUNCS'; rg '^[_a-zA-Z].*:$' "$D/dis.txt" | rg -v '^_?_?Z?N?St3' | head -150
 ```
 Then read one function: `awk '/^FUNC_LABEL:$/{p=1;next} p&&/^[_a-zA-Z].*:$/{exit} p' $D/dis.txt | rg 'bl|b\.|cmp|literal|mov\s+w2'`.
 
 Electron:
 ```sh
-A=./app.asar; D=$(mktemp -d "${TMPDIR:-/tmp}/re.XXXXXX"); X="$D/asar"; asar extract "$A" "$X" && jq '{name,version,main}' $X/package.json; find $X -path '*/node_modules' -prune -o -type f \( -name '*.js' -o -name '*.node' \) -print | head -60; ls ${A}.unpacked/node_modules 2>/dev/null; rg -uu -l --glob '!node_modules' 'exposeInMainWorld' $X
+A=./app.asar; D=$(mktemp -d ./re.XXXXXX); X="$D/asar"; asar extract "$A" "$X" && jq '{name,version,main}' $X/package.json; find $X -path '*/node_modules' -prune -o -type f \( -name '*.js' -o -name '*.node' \) -print | head -60; ls ${A}.unpacked/node_modules 2>/dev/null; rg -uu -l --glob '!node_modules' 'exposeInMainWorld' $X
 ```
 Then slice the needle across the bundle: `rg -uu -o --glob '!node_modules' '.{0,250}NEEDLE.{0,250}' $X | head -20`.
 

@@ -174,17 +174,74 @@ test('surface CRUD: idempotent upsert, 5 statuses including invalid, legacy DB m
     try {
       const scoped = migrated.forGraph(project.id, graphId)
       assert.equal(migrated.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='surface_anchors'").get(), undefined)
-      scoped.upsertSurface(project.id, { items: [{ handle: 'service:10.0.0.1:80(http)', status: 'invalid' }] })
+      scoped.upsertSurface(project.id, { items: [{ handle: 'service:10.0.0.1:80(http)', status: 'invalid', note: 'migrated note' }] })
       const surface = scoped.readSurface(project.id)
       assert.equal(surface.nodes.length, 2)
       assert.equal(surface.edges.length, 1)
       assert.equal(surface.nodes.find(n => n.handle === 'service:10.0.0.1:80(http)')!.status, 'invalid')
+      assert.equal(surface.nodes.find(n => n.handle === 'service:10.0.0.1:80(http)')!.note, 'migrated note')
+      assert.ok(migrated.db.prepare('PRAGMA table_info(surface_nodes)').all().some(c => c.name === 'note'))
       assert.equal(migrated.db.prepare('PRAGMA foreign_key_check').all().length, 0)
     } finally {
       migrated.close()
     }
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+
+  // Already-upgraded 5-state tables created before the note column must still gain it.
+  const noteDir = mkdtempSync(path.join(os.tmpdir(), 'redx-surface-note-migrate-'))
+  const noteDbPath = path.join(noteDir, 'five-state.db')
+  try {
+    const initial = new Store(noteDbPath)
+    const project = initial.createProject({ title: 'FiveState', origin: '10.0.0.1', goal: 'Note migrate' }).project
+    const graphId = initial.projectGraphs(project.id)[0].id
+    initial.close()
+
+    const raw = new DatabaseSync(noteDbPath)
+    raw.exec('PRAGMA foreign_keys = OFF')
+    raw.exec(`
+      DROP TABLE surface_edges;
+      DROP TABLE surface_nodes;
+      CREATE TABLE surface_nodes (
+        project_id  TEXT NOT NULL,
+        graph_id    TEXT NOT NULL,
+        handle      TEXT NOT NULL,
+        status      TEXT NOT NULL DEFAULT 'discovered' CHECK (status IN ('discovered', 'in_progress', 'done', 'hit', 'invalid')),
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL,
+        PRIMARY KEY (project_id, graph_id, handle),
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+      CREATE TABLE surface_edges (
+        project_id  TEXT NOT NULL,
+        graph_id    TEXT NOT NULL,
+        src         TEXT NOT NULL,
+        dst         TEXT NOT NULL,
+        rel         TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
+        PRIMARY KEY (project_id, graph_id, src, dst, rel),
+        FOREIGN KEY (project_id, graph_id, src) REFERENCES surface_nodes(project_id, graph_id, handle) ON DELETE CASCADE,
+        FOREIGN KEY (project_id, graph_id, dst) REFERENCES surface_nodes(project_id, graph_id, handle) ON DELETE CASCADE
+      );
+    `)
+    raw.prepare('INSERT INTO surface_nodes VALUES (?,?,?,?,?,?)').run(project.id, graphId, 'ip:10.0.0.1', 'discovered', 1, 1)
+    raw.close()
+
+    const migrated = new Store(noteDbPath)
+    try {
+      const scoped = migrated.forGraph(project.id, graphId)
+      assert.ok(migrated.db.prepare('PRAGMA table_info(surface_nodes)').all().some(c => c.name === 'note'))
+      scoped.upsertSurface(project.id, { items: [{ handle: 'ip:10.0.0.1', status: 'in_progress', note: '22 open' }] })
+      const surface = scoped.readSurface(project.id)
+      assert.equal(surface.nodes.find(n => n.handle === 'ip:10.0.0.1')!.status, 'in_progress')
+      assert.equal(surface.nodes.find(n => n.handle === 'ip:10.0.0.1')!.note, '22 open')
+      assert.equal(migrated.db.prepare('PRAGMA foreign_key_check').all().length, 0)
+    } finally {
+      migrated.close()
+    }
+  } finally {
+    rmSync(noteDir, { recursive: true, force: true })
   }
 })
 

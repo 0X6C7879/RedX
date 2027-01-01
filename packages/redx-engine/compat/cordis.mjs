@@ -42,7 +42,7 @@ const PLANNER_CONCLUDE_BLOCKED_TOOLS = new Set([
 export function plannerConcludeReadGuard(isConcludeOnly) {
   return exec => {
     if (!isConcludeOnly() || !PLANNER_CONCLUDE_BLOCKED_TOOLS.has(exec.name)) return undefined
-    return rewriteToolNames('已进入收尾窗口，禁止继续只读查询；请立即根据已知结论保存 STATE 并调用 legion_plan_done 结束本轮。')
+    return rewriteToolNames('已进入收尾窗口，只读查询已禁用；请直接根据已知结论保存 STATE 并调用 legion_plan_done 结束本轮。')
   }
 }
 
@@ -487,7 +487,8 @@ export async function apply(ctx, options) {
         concludeOnly = true
         const concludeLead = timedOut ? '已进入超时收尾' : '尚未调用收尾工具结束本轮'
         const localHits = !planning && !reporting ? harvestWorkspaceHits(cwd, { includeSelf: true, includeSiblings: false, maxLines: 8, maxChars: 900 }) : []
-        const hitsNote = localHits.length ? `\n[自动回收] 工作目录日志检测到疑似命中行（务必核实并提交 Fact/凭据/Flag）：\n${localHits.join('\n')}` : ''
+        const hitTarget = mode === 'benchmark' ? 'Fact/凭据/Flag' : 'Fact/凭据'
+        const hitsNote = localHits.length ? `\n[自动回收] 工作目录日志检测到疑似命中行（请核实并及时提交 ${hitTarget}）：\n${localHits.join('\n')}` : ''
         prompt(rewriteToolNames(planning ? '已进入收尾窗口（只读查询已禁用）：勿再查 Trace/图，直接据已知结论保持缺证 Todo 未完，存 STATE 并立即调 legion_plan_done；不等执行者，不伪造 Fact。' : reporting ? `${concludeLead}。仅据已读真实证据完成报告，缺项标未验证，调 update_finding_report 保存；不重探/伪造。` : run.activity === 'execute'
           ? taskTodoOwner(step,store)
             ? store.forGraph(run.projectId,run.graphId).nodes(run.projectId,['step'],{statuses:['pending','running','paused']}).some(s=>s.id!==step.id&&!s.deleted)

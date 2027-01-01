@@ -755,7 +755,8 @@ test('Postmortem v2 §3/§4: credential hygiene, .redx-creds.txt priority layeri
   assert.match(general, /不替执行者设人为尝试次数限额/)
   assert.doesNotMatch(soldier, /≤50|≤300/)
   assert.match(soldier, /run_in_background:true/)
-  assert.match(soldier, /严禁本机前台阻塞等待/)
+  assert.match(soldier, /避免本机前台阻塞或 sleep 轮询/)
+  assert.match(soldier, /job_output\(wait:true\)/)
   assert.match(soldier, /<available_skills>/)
   // Role prompts must NOT hardcode skill catalogs, tactical heuristics, or stale global-scope claims
   for (const prompt of [commander, general, soldier]) {

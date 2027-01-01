@@ -12,7 +12,7 @@ Write focused Playwright scripts and execute via `run.js` (resolved against this
 ## Execute
 
 ```bash
-# File script (prefer TMPDIR unless persisting via PW_SCRIPT_DIR)
+# File script (throwaway scripts may use TMPDIR; save screenshots/captures cited in evidence[].path under current working directory)
 node run.js /tmp/pw-task.js
 # Short one-off inline snippet (must close browser inside snippet)
 node run.js -e "const b=await chromium.launch({headless:true});try{const p=await b.newPage();await p.goto('http://target');console.log(await p.title())}finally{await b.close()}"

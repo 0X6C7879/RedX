@@ -63,7 +63,7 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
   const kinds = standard ? (['fact', 'goal', 'step', 'finding', 'hint', 'observation'] as const) : (['fact', 'goal', 'step', 'hint', 'observation'] as const)
   const executorGoal = step && !isReportStep(step) && !isPlanner ? step.goalId : undefined
   const goalScope = (goalId = executorGoal) => goalId ? store.goalPath(run.projectId, goalId) : undefined
-  const readGraph = tool('read_graph', isPlanner ? '无 id 读全图 title 索引(goalId 可限定子路径)；有 id 读摘要(detail=doc 展开引用)' : '无 id 读本 Goal 路径 title 索引(传根 goalId 看全图)；有 id 读摘要(detail=doc 展开引用)', Type.Object({ id: Type.Optional(Type.String()), detail: Type.Optional(Type.Union([Type.Literal('summary'), Type.Literal('doc')])), offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), order:Type.Optional(Type.Union([Type.Literal('oldest'),Type.Literal('newest')])), kinds: Type.Optional(Type.Array(Type.Union(kinds.map(k => Type.Literal(k))), { uniqueItems: true })), goalId: Type.Optional(Type.String()) }, { additionalProperties: false }), async args => {
+  const readGraph = tool('read_graph', (isPlanner || isReportStep(step)) ? '无 id 读全图 title 索引(goalId 可限定子路径)；有 id 读摘要(detail=doc 展开引用)' : '无 id 读本 Goal 路径 title 索引(传根 goalId 看全图)；有 id 读摘要(detail=doc 展开引用)', Type.Object({ id: Type.Optional(Type.String()), detail: Type.Optional(Type.Union([Type.Literal('summary'), Type.Literal('doc')])), offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), order:Type.Optional(Type.Union([Type.Literal('oldest'),Type.Literal('newest')])), kinds: Type.Optional(Type.Array(Type.Union(kinds.map(k => Type.Literal(k))), { uniqueItems: true })), goalId: Type.Optional(Type.String()) }, { additionalProperties: false }), async args => {
     if (args.id) return { ...readView(store.readNode(run.projectId, args.id, args.detail)), ...capacity() }
     const offset = args.offset ?? 0, limit = args.limit ?? 100, selected = new Set(args.kinds ?? kinds)
     const scope = goalScope(args.goalId)
@@ -118,11 +118,11 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
         }, { source: worker.name })
         return preformatted(JSON.stringify({ nodes: res.handles.length, created: res.createdHandles.length, edges: res.edgesCreated }), res)
       }),
-      tool('record_credential', "存任意明文密码/密钥/Token 到全局共用凭据库（配置/源码/DB/日志/泄露/命中均可；secret 仅填明文，拒一次性 JWT/Flag/说明文字）。password/token 最长 256 并同步 $DSH_CREDS_FILE；超过 256 或 PEM/私钥用 kind=key（最长 4096，仅入库）", Type.Object({
+      tool('record_credential', "存任意明文密码/密钥/Token 到全局共用凭据库（配置/源码/DB/日志/泄露/命中均可；secret 仅填明文，拒一次性 JWT/Flag/说明文字）。password/token 同步 $DSH_CREDS_FILE，长密钥或 PEM/私钥用 kind=key（仅入库）", Type.Object({
         credentials: Type.Array(Type.Object({
           user: Type.Optional(Type.String()),
           secret: Type.String({ minLength: 1, description: 'password/token≤256；超过 256 或 PEM/私钥用 kind=key（≤4096）' }),
-          kind: Type.Optional(Type.Union([Type.Literal('password'), Type.Literal('key'), Type.Literal('token')], { description: '默认 password；私钥/长密钥用 key' })),
+          kind: Type.Optional(Type.Union([Type.Literal('password'), Type.Literal('key'), Type.Literal('token')], { description: '默认 password' })),
         }, { additionalProperties: false }), { minItems: 1, maxItems: 32 }),
       }, { additionalProperties: false }), args => {
         const res = store.upsertCredentials(run.projectId, args.credentials.map(item => ({ ...item, kind: item.kind as CredentialKind | undefined })), { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
@@ -132,7 +132,7 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
         }
         return preformatted(JSON.stringify({ saved: res.count }), res)
       }),
-      tool('list_credentials', "按需获取全局共用凭据库全部明文凭据（无条数限制，跨题当密码字典复用；Shell 也可直接读 $DSH_CREDS_FILE）", Type.Object({}, { additionalProperties: false }), () => {
+      tool('list_credentials', standard ? "按需获取全局共用凭据库全部明文凭据（无条数限制，可横向复测全部服务；Shell 也可直接读 $DSH_CREDS_FILE）" : "按需获取全局共用凭据库全部明文凭据（无条数限制，跨题当密码字典复用；Shell 也可直接读 $DSH_CREDS_FILE）", Type.Object({}, { additionalProperties: false }), () => {
         const creds = store.listCredentials(run.projectId, { graphId: run.graphId ?? undefined, taskKey: step?.taskKey })
         return { count: creds.length, credentials: formatCredentialsList(creds) }
       }, false, () => true),
@@ -214,9 +214,9 @@ export function graphTools(context: TaskContext, finish: (error?: string) => voi
         const ack = { id: fact.id, title: fact.title, ...(fact.stepId ? { stepId: fact.stepId } : {}), evidenceCount: fact.evidence.length }
         return preformatted(JSON.stringify(ack), fact)
       }),
-      ...(standard ? [tool('submit_finding', "仅注册本目标已触发且验证的漏洞，不凭版本/CVE/猜测。title 名称、type 类别、description 摘要，severity/assetIds/factIds 保留。仅按 Planner 请求在原 Worker Session 写报告，不自动建报告 Agent；新 Finding 经 FGS 增量通知调度者。", Type.Object({ title: Type.String(), description: Type.String({ maxLength: FACT_DESCRIPTION_MAX_CHARS }), type: Type.String(), severity: Type.Union(['critical','high','medium','low'].map(v => Type.Literal(v))), assetIds: Type.Array(Type.String()), factIds: refs }), args => store.addFinding(run.projectId, { ...args, creator: worker.name, runId: run.id }))] : []),
+      ...(standard ? [tool('submit_finding', "仅注册本目标已触发且验证的漏洞，不凭版本/CVE/猜测。title 名称、type 类别、description 摘要，severity/assetIds/factIds 保留。仅按 Planner 请求在原 Worker Session 写报告，不自动建报告 Agent；新 Finding 经 FGS 增量通知调度者。", Type.Object({ title: Type.String(), description: Type.String({ maxLength: FACT_DESCRIPTION_MAX_CHARS, description: '漏洞触发摘要（关联 Fact 填 factIds，不粘口令或大段原始输出）' }), type: Type.String(), severity: Type.Union(['critical','high','medium','low'].map(v => Type.Literal(v))), assetIds: Type.Array(Type.String()), factIds: refs }), args => store.addFinding(run.projectId, { ...args, creator: worker.name, runId: run.id }))] : []),
       // Intentionally non-domained (omitted from domain-catalog.json): standalone scanner file-ingestion tool.
-      tool('ingest_scan', "摄取工作目录相对路径扫描/逆向输出（nmap-xml/bbot-jsonl/fscan/ghidra-json/nm-symbols）入攻击面图并写不唤醒 Planner、不挂本 Step 的汇总 Fact。nmap/bbot/fscan 按本题 scope 与 currentTargets 过滤，excludedTargets/oldTargets 不写入；开放端口写入主机 note，不按端口建 service 节点；target 为 CIDR 时写入该 cidr 并 contains 到发现的 IP。逆向只建 bin 节点并在 note 记函数数量。扫描汇总 Fact 不算本 Step 结论 Fact。", Type.Object({ format: Type.Union([Type.Literal('nmap-xml'), Type.Literal('bbot-jsonl'), Type.Literal('fscan'), Type.Literal('ghidra-json'), Type.Literal('nm-symbols')]), path: Type.String({ minLength: 1 }), target: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }), args => {
+      tool('ingest_scan', "摄取工作目录相对路径扫描/逆向输出（nmap-xml/bbot-jsonl/fscan/ghidra-json/nm-symbols）入攻击面图并写不唤醒 Planner、不挂本 Step 的汇总 Fact。" + (standard ? "nmap/bbot/fscan 按本项目 scope 过滤；" : "nmap/bbot/fscan 按本题 scope 与 currentTargets 过滤，excludedTargets/oldTargets 不写入；") + "开放端口写入主机 note，不按端口建 service 节点；target 为 CIDR 时写入该 cidr 并 contains 到发现的 IP。逆向只建 bin 节点并在 note 记函数数量。扫描汇总 Fact 不算本 Step 结论 Fact。", Type.Object({ format: Type.Union([Type.Literal('nmap-xml'), Type.Literal('bbot-jsonl'), Type.Literal('fscan'), Type.Literal('ghidra-json'), Type.Literal('nm-symbols')]), path: Type.String({ minLength: 1 }), target: Type.Optional(Type.String({ minLength: 1 })) }, { additionalProperties: false }), args => {
         const workspaceRoot = run.workspaceRoot ?? path.join(config.workspaceRoot ?? path.join(os.tmpdir(), 'redx-workspaces'), run.projectId)
         const originId = run.graphId ? store.projectGraph(run.projectId, run.graphId).originId : 'origin'
         const scopeText = store.scopeFact(run.projectId).description + '\n' + store.node<Fact>(run.projectId, originId, 'fact').description

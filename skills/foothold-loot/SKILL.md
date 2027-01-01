@@ -33,7 +33,7 @@ allowed-tools:
   ssh <target> 'sh -s -- -q -s' < "$REDX_TOOLS_BIN/linpeas.sh" > linpeas.out 2>&1   # -q 去横幅，-s 快速模式；需深度检查再换 -q -a
   ssh <target> 'sh -s'          < "$REDX_TOOLS_BIN/les.sh"     > les.out 2>&1       # linux-exploit-suggester 内核 CVE 匹配
   ```
-- **仅 WebShell / 命令执行**：先 `uname -m` 定 arch（`x86_64`→64、`i686`/`i386`→32，静态链接报错再用 `pspy*s`），从 `$REDX_TOOLS_BIN` 上传对应二进制。目标侧短连接用 `nohup ... </dev/null &` 落盘（裸 `&` 会被 SIGHUP 杀）；本机仍用 `bash(run_in_background:true)` 收割，不 `sleep` 轮询：
+- **仅 WebShell / 命令执行**：先 `uname -m` 定 arch（`x86_64`→64、`i686`/`i386`→32，静态链接报错再用 `pspy*s`），从 `$REDX_TOOLS_BIN` 上传对应二进制。目标侧短连接用 `nohup ... </dev/null &` 落盘（裸 `&` 会被 SIGHUP 杀），后续按需发轻量命令读结果文件，避免在本机 `sleep` 轮询：
   ```bash
   nohup ./linpeas.sh -q -s > linpeas.out 2>&1 </dev/null &    # SUID/SGID、sudo、capabilities、cron、可写路径、容器逃逸、内核
   nohup timeout 90 ./pspy64 > pspy.out 2>&1 </dev/null &      # pspy 永不自退，需限时收集 cron/服务命令行及其中密钥（无 timeout 时 60-90s 后手动结束）
@@ -58,6 +58,6 @@ allowed-tools:
 ## 纪律
 
 - **权限每升一级宜重跑一轮**：新角色、新主机或提权后的可见路由、文件、凭据与网络拓扑都会变化，低权时期的旧印象可能已经过时。
-- 发现的明文凭据以及**疑似口令/密钥的高熵字符串或可疑配置值**，拿不准也可以先收，尽快 `fgs_publish(action=credential)` 当字典料入库并横向复用（只填真实明文值，排除一次性 JWT、Flag 与非凭据占位说明，以免被校验拒收）。password/token 最长 256；超过 256 或 PEM/私钥用 `kind:"key"`（最长 4096，不同步 `$DSH_CREDS_FILE`）。新立足点、跳板或提权路径同步记入 `fgs_publish(action=surface)`（开放端口写在 IP note，可利用服务才建 `service:`）并用 `fgs_publish(action=fact)` 记录复现结论。
+- 发现的明文凭据以及**疑似口令/密钥的高熵字符串或可疑配置值**，拿不准也可以先收，尽快 `fgs_publish(action=credential)` 当字典料入库并横向复用（只填真实明文值，排除一次性 JWT、Flag 与非凭据占位说明，以免被校验拒收）。私钥或长密钥用 `kind:"key"`（仅入库，不同步 `$DSH_CREDS_FILE`；长度边界见工具 Schema）。新立足点、跳板或提权路径同步记入 `fgs_publish(action=surface)`（开放端口写在 IP note，可利用服务才建 `service:`）并用 `fgs_publish(action=fact)` 记录复现结论。
 - 搜刮产物存当前工作目录相对路径，`fgs_publish(action=fact)` 只写增量结论，完整输出填 `evidence[].path`，不贴全量。
 - 不碰平台/评分设施，不使目标崩溃。

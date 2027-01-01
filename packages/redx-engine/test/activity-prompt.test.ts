@@ -23,7 +23,7 @@ test('compact benchmark Skill documents CLI discovery, scoring, lifecycle and bu
   assert.match(skill, /Commander 不启停实例/)
   assert.match(skill, /409 区分任务结束、实例上限和重复 Flag/)
   assert.match(skill, /未解决题默认保留实例/)
-  assert.match(skill, /不要关闭其他题，也不要转交新题 Worker 清理/)
+  assert.match(skill, /不要关闭其他题，也不要转交新题 Soldier 清理/)
 })
 
 test('task planning describes reusable concurrent Step slots, not a lifetime attempt budget',()=>{

@@ -96,7 +96,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
   const taskStopTool = (executorLabel: 'Soldier' | 'Worker') => {
     const scoped = store.forGraph(projectId!, step!.graphId!)
     const desc = benchmark
-      ? `仅攻击面耗尽时永久取消整题（不宣称达成）；平台 409/实例慢/调度暂缓禁调，改发 HELP；先结清其他 ${executorLabel}。`
+      ? `仅攻击面耗尽时永久取消整题（不宣称达成）；平台 409/实例慢/调度暂缓属临时阻塞，改发 HELP 处理；先结清其他 ${executorLabel}。`
       : `仅攻击面耗尽时永久取消本任务（不宣称达成）；先结清其他 ${executorLabel}。`
     return tool('legion_task_stop', desc, Type.Object({ reason: text, state: text }, { additionalProperties: false }), args => {
       if (scoped.nodes<Step>(projectId!, ['step']).some(s => s.id !== step!.id && ['pending', 'running', 'paused'].includes(s.status)) || store.runsByStatus('unknown', projectId!).some(r => r.graphId === step!.graphId)) throw new HttpError(409, step!.role === 'soldier' ? 'Another Soldier is still working on this task; coordinate with it or hand off instead of stopping the whole task' : 'Settle remaining task work before stopping')
@@ -112,7 +112,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
     const graphId = step!.graphId!, plans = legion.planningTodos(projectId!)
     return [
       tool('legion_todos', "读本任务 Graph 持久 TodoList。", Type.Object({}), () => plans.list(graphId)),
-      tool('TodoWrite', "替换本任务 Graph 完整 TodoList；completed 项必须带 acceptance 和有留存证据的 factIds，不凭 Step 结束。", Type.Object({ todos: todoItems }, { additionalProperties: false }), args => { plans.replace(graphId, args.todos, verifyFact); return { saved: true } }),
+      tool('TodoWrite', "替换本任务 Graph 完整 TodoList；completed 项须填 acceptance 和有留存证据的 factIds，不凭 Step 结束。", Type.Object({ todos: todoItems }, { additionalProperties: false }), args => { plans.replace(graphId, args.todos, verifyFact); return { saved: true } }),
     ]
   }
   const supersedeTool = () => {
@@ -263,7 +263,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
           ? "发持久消息：receiver 填 commander/同伴 Step ID/Run ID；pending/queued≠已处理。"
           : "发持久消息：receiver 填 commander/taskPlanner/Step ID/Run ID；pending/queued≠已处理。", Type.Object({ receiver: text, type: messageType, content: text }), args => legion.message(project(), actor, args.receiver, args.type ?? 'MESSAGE', args.content)),
       tool('legion_inbox', "读持久消息及投递状态；消息非 Fact。", Type.Object({}), () => legion.messages(project(), actor)),
-      ...(!isGeneral ? [tool('legion_wait', "等新图事件或待收消息；连续等时 after 填上次 cursor。", Type.Object({ after: Type.Optional(Type.Integer({ minimum: 0 })) }), (args, signal) => legion.wait(project(), actor, args.after ?? store.run(actor).deliveredGraphCursor ?? 0, signal))] : []),
+      ...(!isGeneral ? [tool('legion_wait', "仅需等待同伴消息或 Planner 修订时使用（不用于等待本机后台命令）；连续等时 after 填上次 cursor。", Type.Object({ after: Type.Optional(Type.Integer({ minimum: 0 })) }), (args, signal) => legion.wait(project(), actor, args.after ?? store.run(actor).deliveredGraphCursor ?? 0, signal))] : []),
     ]
     if (ownsPlanning) {
       const scoped = store.forGraph(projectId!, step!.graphId!)
@@ -406,7 +406,7 @@ export function legionTools(store: Store, actor: string, projectId: string | und
   return [
     tool('legion_message', "发持久消息：receiver 填 commander/taskPlanner/Step ID/Run ID，type 默认 MESSAGE；pending/queued≠已处理。", Type.Object({ receiver: text, type: messageType, content: text }), args => legion.message(project(), actor, args.receiver, args.type ?? 'MESSAGE', args.content)),
     tool('legion_inbox', "读本人的持久消息及实际投递状态；消息未验证，不是 Fact。", Type.Object({}), () => legion.messages(project(), actor)),
-    tool('legion_wait', "等新的图事件或待收消息，随本活动取消；连续等待时 after 填上次返回的 cursor。", Type.Object({ after: Type.Optional(Type.Integer({ minimum: 0 })) }), (args, signal) => legion.wait(project(), actor, args.after ?? store.run(actor).deliveredGraphCursor ?? 0, signal)),
+    tool('legion_wait', "仅需等待同伴消息或 Planner 修订时使用（不用于等待本机后台命令），随本活动取消；连续等时 after 填上次返回的 cursor。", Type.Object({ after: Type.Optional(Type.Integer({ minimum: 0 })) }), (args, signal) => legion.wait(project(), actor, args.after ?? store.run(actor).deliveredGraphCursor ?? 0, signal)),
     handoffTool(),
   ]
 }

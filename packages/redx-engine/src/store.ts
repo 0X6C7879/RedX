@@ -351,32 +351,33 @@ export class Store {
   private migrateSurfaceTables() {
     this.db.exec('DROP TABLE IF EXISTS surface_anchors; DROP INDEX IF EXISTS idx_surface_anchors_fact;')
     const row = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='surface_nodes'").get() as { sql?: string } | undefined
-    if (!row?.sql || row.sql.includes("'invalid'")) return
-    this.db.exec('PRAGMA foreign_keys = OFF')
-    try {
-      this.transaction(() => {
-        this.db.exec(`
-          CREATE TABLE surface_nodes_next (
-            project_id  TEXT    NOT NULL,
-            graph_id    TEXT    NOT NULL,
-            handle      TEXT    NOT NULL,
-            status      TEXT    NOT NULL DEFAULT 'discovered'
-                        CHECK (status IN ('discovered', 'in_progress', 'done', 'hit', 'invalid')),
-            created_at  INTEGER NOT NULL,
-            updated_at  INTEGER NOT NULL,
-            PRIMARY KEY (project_id, graph_id, handle),
-            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
-          );
-          INSERT INTO surface_nodes_next(project_id,graph_id,handle,status,created_at,updated_at)
-          SELECT project_id,graph_id,handle,status,created_at,updated_at FROM surface_nodes;
-          DROP TABLE surface_nodes;
-          ALTER TABLE surface_nodes_next RENAME TO surface_nodes;
-          CREATE INDEX IF NOT EXISTS idx_surface_nodes_status
-            ON surface_nodes(project_id, graph_id, status);
-        `)
-      })
-    } finally {
-      this.db.exec('PRAGMA foreign_keys = ON')
+    if (row?.sql && !row.sql.includes("'invalid'")) {
+      this.db.exec('PRAGMA foreign_keys = OFF')
+      try {
+        this.transaction(() => {
+          this.db.exec(`
+            CREATE TABLE surface_nodes_next (
+              project_id  TEXT    NOT NULL,
+              graph_id    TEXT    NOT NULL,
+              handle      TEXT    NOT NULL,
+              status      TEXT    NOT NULL DEFAULT 'discovered'
+                          CHECK (status IN ('discovered', 'in_progress', 'done', 'hit', 'invalid')),
+              created_at  INTEGER NOT NULL,
+              updated_at  INTEGER NOT NULL,
+              PRIMARY KEY (project_id, graph_id, handle),
+              FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+            INSERT INTO surface_nodes_next(project_id,graph_id,handle,status,created_at,updated_at)
+            SELECT project_id,graph_id,handle,status,created_at,updated_at FROM surface_nodes;
+            DROP TABLE surface_nodes;
+            ALTER TABLE surface_nodes_next RENAME TO surface_nodes;
+            CREATE INDEX IF NOT EXISTS idx_surface_nodes_status
+              ON surface_nodes(project_id, graph_id, status);
+          `)
+        })
+      } finally {
+        this.db.exec('PRAGMA foreign_keys = ON')
+      }
     }
     if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='surface_nodes'").get()
       && !this.db.prepare('PRAGMA table_info(surface_nodes)').all().some((c: any) => c.name === 'note'))

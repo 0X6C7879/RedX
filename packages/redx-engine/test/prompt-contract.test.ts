@@ -41,7 +41,7 @@ test('Standard-mode planning, pure Executors and report-only delivery stay disti
   assert.match(standardPlanner, /详证不写入 note/)
   const standardMain = legionMission('main','standard')
   assert.match(standardMain, /仅用户\/外部消息唤醒你一轮/)
-  assert.doesNotMatch(standardMain, /Worker\/Planner 事件经 800ms 防抖唤醒|据 Board wake:yes|仅协调工具，不读攻击 Trace/)
+  assert.doesNotMatch(standardMain, /Worker\/Planner 事件经 800ms 防抖唤醒|据 Board wake:yes|仅协调工具，不读攻击 Trace|攻击成功|不查宿主\/运行时\/配置目录/)
   for (const mode of ['benchmark','standard'] as const) {
     const executor = legionMission(executorRole(mode),mode,false)
     for (const rule of [/Step Executor/, /taskPlanner/, /不规划全局、不委派、不验收 Goal/, /不伪造 Fact/, /确证即交，不攒/, /本 Step 内的其他工作/, /knownFacts 只给本题其他活跃 Fact 的标题，需要细节时按 id 读/, /传输失败\/认证失败\/执行不完整\/目标否定/]) assert.match(executor, rule)
@@ -102,7 +102,13 @@ test('enabled Skill catalog descriptions are Chinese; local workflow examples st
     }
     assert.doesNotMatch(text, /其他方向|别的方向/, `${entry.name} must not instruct Step Executors to leave their Step`)
     assert.doesNotMatch(text, /\{baseDir\}/, `${entry.name} must use relative paths resolved from <skill_resources> instead of unreplaced {baseDir}`)
+    assert.doesNotMatch(text, /严禁|禁止|禁调|禁长句|不得|务必|必须|MUST NOT|NEVER|FORBIDDEN/, `${entry.name} must avoid hard imperative phrasing`)
   }
+  const leanrea = readFileSync(new URL('leanrea/SKILL.md', root), 'utf8')
+  assert.doesNotMatch(leanrea, /invoke MCP|\$\{TMPDIR:-\/tmp\}\/re\.XXXXXX|\$TMPDIR\/re\//)
+  assert.match(leanrea, /mktemp -d \.\/re\.XXXXXX/)
+  const tsec = readFileSync(new URL('tsecbench-api/SKILL.md', root), 'utf8')
+  assert.doesNotMatch(tsec, /Worker/)
   const tunnel = readFileSync(new URL('network-tunnel/SKILL.md', root), 'utf8')
   assert.doesNotMatch(tunnel, /\b(?:1080|18080)\b/, 'network-tunnel must not hardcode shared listener ports')
   assert.match(tunnel, /ExitOnForwardFailure=yes/)
@@ -126,8 +132,15 @@ test('Benchmark and Standard tool descriptions stay mode-isolated without cross-
 
     for (const list of [stdMainTools, stdPlanTools, stdWorkerTools, domainTools(stdMainTools), domainTools(stdPlanTools), domainTools(stdWorkerTools)]) {
       const joined = list.map(t => `${t.name}: ${t.description}`).join('\n')
-      assert.doesNotMatch(joined, /Commander|Soldier|Benchmark|实例清理|平台完成后|整题|平台 409/)
+      assert.doesNotMatch(joined, /Commander|Soldier|Benchmark|实例清理|平台完成后|整题|平台 409|currentTargets|excludedTargets|oldTargets|跨题/)
+      assert.doesNotMatch(joined, /严禁|禁止|禁调|禁长句|不得|务必|必须/)
     }
+    const stdPlanDomained = domainTools(stdPlanTools)
+    assert.match(stdPlanDomained.find(t => t.name === 'legion_todo')!.description, /acceptance.*factIds/)
+    const repFinding = stdScoped.addFinding(std.id, { title: 'rf', description: 'rd', type: 't', severity: 'low', factIds: [stdScoped.addFact(std.id, 'rproof', {}).id] })
+    const repRun = store.claim(std.id, 'execute', worker, stdScoped.requestFindingReport(std.id, repFinding.id).id)
+    const repDomained = domainTools(graphTools({ store: stdScoped, run: repRun, worker, config, signal: new AbortController().signal }, () => {}))
+    assert.match(repDomained.find(t => t.name === 'fgs_query')!.description, /全图 title 索引/)
 
     // Domained and chat schemas must not emit degenerate anyOf unions on colliding string fields.
     const hasAnyOf = (node: unknown): boolean => {
@@ -146,6 +159,7 @@ test('Benchmark and Standard tool descriptions stay mode-isolated without cross-
     }
     const stdPublish = stdWorkerDomained.find(t => t.name === 'fgs_publish')!
     assert.equal((stdPublish.parameters as any).properties.description.maxLength, 3000)
+    assert.equal((stdPublish.parameters as any).properties.description.description, undefined, 'Standard fgs_publish merged description must not leak Fact-only evidence[].path hint onto finding')
     const stdEvidence = stdWorkerDomained.find(t => t.name === 'evidence_query')!
     assert.equal((stdEvidence.parameters as any).properties.run_id.type, 'string')
     const stdResource = stdWorkerDomained.find(t => t.name === 'resource_manage')!
@@ -235,6 +249,7 @@ test('every tool a role prompt names is one that role can call', () => {
       ['report', reportWorkflowPrompt, stdTools(store.claim(std.id, 'execute', worker, main.requestFindingReport(std.id, finding.id).id))],
     ] as const
     for (const [role, prompt, available] of roles) {
+      assert.doesNotMatch(prompt, /严禁|禁止|禁调|禁长句|不得|务必|必须/, `${role} prompt must avoid hard imperative phrasing`)
       const named = [...prompt.matchAll(/([a-z_]+)(?: \(action=|\(\{action:")([a-z_]+)/g)].map(m => m[1] + '.' + m[2])
       assert.ok(named.length > 2, role)
       for (const name of new Set([...named, ...prompt.match(/\b(?:finish_step|legion_handoff|legion_deadline|legion_finish|legion_stop|update_finding_report|ingest_scan)\b/g) ?? []])) assert.ok(available.has(name), `${role} is told to use ${name}`)
